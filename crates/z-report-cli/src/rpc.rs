@@ -93,8 +93,8 @@ pub enum Action {
 }
 
 fn dates(from: &str, to: &str) -> Result<()> {
-    chrono::NaiveDate::parse_from_str(from, "%Y-%m-%d")?;
-    chrono::NaiveDate::parse_from_str(to, "%Y-%m-%d")?;
+    jiff::civil::Date::strptime("%Y-%m-%d", from)?;
+    jiff::civil::Date::strptime("%Y-%m-%d", to)?;
     anyhow::ensure!(from <= to, "Start date must precede end date");
     Ok(())
 }
@@ -114,7 +114,7 @@ pub fn dispatch(engine: &Engine, request: Request) -> Result<Value> {
         Action::Overview => {
             store.recover_reads()?;
             let (pending, sessions) = store.overview_counts()?;
-            let settings = store.settings();
+            let settings = store.settings()?;
             // Availability discovery is local and never launches a model.
             let evaluators: Vec<_> = evaluator::discover(&settings)
                 .into_iter()
@@ -215,18 +215,8 @@ pub fn dispatch(engine: &Engine, request: Request) -> Result<Value> {
             file.write_all(export::to_markdown(&entries, &from, &to).as_bytes())?;
             json!({"path":path})
         }
-        Action::Settings => json!(store.settings()),
-        Action::UpdateSettings { patch } => {
-            let mut value = serde_json::to_value(store.settings())?;
-            let values = patch.as_object().context("Settings must be an object")?;
-            for (key, v) in values {
-                anyhow::ensure!(value.get(key).is_some(), "Unknown setting: {key}");
-                value[key] = v.clone();
-            }
-            let settings: Settings = serde_json::from_value(value)?;
-            store.save_settings(&settings)?;
-            json!(settings)
-        }
+        Action::Settings => json!(store.settings()?),
+        Action::UpdateSettings { patch } => json!(store.patch_settings(&patch)?),
         Action::EvalRuns => json!(store.recent_eval_runs(50)?),
         Action::ReadStart { .. } | Action::Scan => unreachable!(),
     };

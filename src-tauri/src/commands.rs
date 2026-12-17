@@ -42,7 +42,7 @@ pub fn overview(app: AppHandle, state: State<AppState>) -> CmdResult<Overview> {
         (
             pending,
             session_count,
-            store.settings(),
+            store.settings().map_err(err)?,
             store.kv_get("last_scan_at"),
             store
                 .read_cycle(None)
@@ -250,19 +250,19 @@ pub fn write_file(path: String, content: String) -> CmdResult<()> {
 }
 
 #[tauri::command]
-pub fn get_settings(state: State<AppState>) -> Settings {
-    state.store.lock().unwrap().settings()
+pub fn get_settings(state: State<AppState>) -> CmdResult<Settings> {
+    state.store.lock().unwrap().settings().map_err(err)
 }
 
 #[tauri::command]
-pub fn set_settings(state: State<AppState>, settings: Settings) -> CmdResult<()> {
-    let path_changed = {
-        let store = state.store.lock().unwrap();
-        let path_changed = store.settings().claude_path != settings.claude_path;
-        store.save_settings(&settings).map_err(err)?;
-        path_changed
-    };
-    if path_changed {
+pub fn set_settings(state: State<AppState>, patch: serde_json::Value) -> CmdResult<()> {
+    let settings = state
+        .store
+        .lock()
+        .unwrap()
+        .patch_settings(&patch)
+        .map_err(err)?;
+    if patch.get("claude_path").is_some() {
         if let Some(busy) = state.lifecycle.begin_probe() {
             let availability = evaluator::probe(&settings, &busy);
             *state.availability.lock().unwrap() = availability;
@@ -295,6 +295,7 @@ pub fn restart_app(app: AppHandle) {
 pub fn delete_all_data(state: State<AppState>) -> CmdResult<()> {
     let store = state.store.lock().unwrap();
     let _lock = z_report_core::engine::lock(&store, "read").map_err(err)?;
+    let _scan_lock = z_report_core::engine::lock(&store, "scan").map_err(err)?;
     store.wipe_all().map_err(err)?;
     let eval_dir = store::data_dir().join("eval");
     if eval_dir.exists() {

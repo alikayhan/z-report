@@ -166,7 +166,10 @@ export function mockInvoke(cmd: string, args?: Record<string, unknown>): Promise
     case "eval_runs":
       return respond(runs);
     case "get_settings":
-      return respond(settings);
+      return respond({ ...settings });
+    case "set_settings":
+      Object.assign(settings, args?.patch);
+      return respond(null);
     case "export_data":
       return respond({
         markdown: `# Z Report — ${today}\n\n### Shipped incremental transcript ingestion\n_Committed_\n\nBuilt discovery, extraction, and verification.\n\n- ✓ cargo test passes _(Locally verified)_\n- ✓ Committed on main _(Committed)_\n`,

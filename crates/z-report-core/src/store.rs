@@ -241,14 +241,40 @@ impl Store {
         Ok(())
     }
 
-    pub fn settings(&self) -> Settings {
-        self.kv_get("settings")
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+    pub fn settings(&self) -> Result<Settings> {
+        use rusqlite::OptionalExtension;
+        let value: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM kv WHERE key='settings'", [], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        Ok(value
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?
+            .unwrap_or_default())
     }
 
-    pub fn save_settings(&self, s: &Settings) -> Result<()> {
-        chrono::NaiveTime::parse_from_str(&s.zread_time, "%H:%M")?;
+    // Both clients may have an older settings screen open. Merge only the
+    // requested fields while holding the same lock as the privacy cleanup.
+    pub fn patch_settings(&self, patch: &serde_json::Value) -> Result<Settings> {
+        let changes = patch
+            .as_object()
+            .ok_or_else(|| anyhow!("Settings must be an object"))?;
+        self.transaction(|| {
+            let mut value = serde_json::to_value(self.settings()?)?;
+            for (key, v) in changes {
+                anyhow::ensure!(value.get(key).is_some(), "Unknown setting: {key}");
+                value[key] = v.clone();
+            }
+            let settings: Settings = serde_json::from_value(value)?;
+            self.write_settings(&settings)?;
+            Ok(settings)
+        })
+    }
+
+    fn write_settings(&self, s: &Settings) -> Result<()> {
+        jiff::civil::Time::strptime("%H:%M", &s.zread_time)?;
         anyhow::ensure!(
             s.scan_interval_min > 0 && s.retention_days <= 3650,
             "Invalid settings"
@@ -257,18 +283,22 @@ impl Store {
             s.excluded_repos.iter().all(|p| Path::new(p).is_absolute()),
             "Repository exclusions must be absolute paths"
         );
-        self.transaction(|| {
-            if !s.retain_prompts {
-                self.conn.execute(
-                    "UPDATE sessions SET facts=json_set(facts,'$.prompts',json('[]'),'$.final_response',NULL,'$.title',NULL)
-                     WHERE json_extract(facts,'$.prompts') IS NOT '[]'
-                        OR json_extract(facts,'$.final_response') IS NOT NULL
-                        OR json_extract(facts,'$.title') IS NOT NULL",
-                    [],
-                )?;
-            }
-            self.kv_set("settings", &serde_json::to_string(s)?)
-        })
+        if !s.retain_prompts {
+            self.conn.execute(
+                "UPDATE sessions SET facts=json_set(facts,'$.prompts',json('[]'),'$.final_response',NULL,'$.title',NULL)
+                 WHERE json_extract(facts,'$.prompts') IS NOT '[]'
+                    OR json_extract(facts,'$.final_response') IS NOT NULL
+                    OR json_extract(facts,'$.title') IS NOT NULL",
+                [],
+            )?;
+        }
+        self.kv_set("settings", &serde_json::to_string(s)?)
+    }
+
+    pub(crate) fn forget_session(&self, id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM sessions WHERE id=?1", [id])?;
+        Ok(())
     }
 
     pub fn session_hash(&self, id: &str) -> Option<(String, String)> {
@@ -316,7 +346,7 @@ impl Store {
                 day,
                 content_hash,
                 json,
-                chrono::Local::now().to_rfc3339()
+                jiff::Timestamp::now().to_string()
             ],
         )?;
         Ok(())
@@ -328,58 +358,42 @@ impl Store {
         day: &str,
         content_hash: &str,
     ) -> Result<bool> {
-        let mut facts = facts.clone();
-        if !self.settings().retain_prompts {
-            facts.prompts.clear();
-            facts.final_response = None;
-            facts.title = None;
-        }
-        let json = serde_json::to_string(&facts)?;
-        let prior: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT facts FROM sessions WHERE id=?1",
-                params![facts.session_id],
-                |r| r.get(0),
-            )
-            .ok();
-        if prior.as_deref() == Some(json.as_str()) {
-            // CASE compares pre-update hashes so metadata-only changes preserve queue state.
-            self.conn.execute(
-                "UPDATE sessions SET content_hash=?2, updated_at=?3,
-                   evaluated_hash=CASE WHEN evaluated_hash=content_hash THEN ?2 ELSE evaluated_hash END
-                 WHERE id=?1",
-                params![
-                    facts.session_id,
-                    content_hash,
-                    chrono::Local::now().to_rfc3339()
-                ],
-            )?;
-            return Ok(false);
-        }
-        self.upsert_session_json(&facts, day, content_hash, &json)?;
-        Ok(true)
-    }
-
-    pub fn pending_sessions(
-        &self,
-        up_to_day: &str,
-        min_day: &str,
-    ) -> Result<Vec<(String, SessionFacts)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT day, facts FROM sessions
-             WHERE content_hash != evaluated_hash AND day <= ?1 AND day >= ?2
-             ORDER BY day ASC",
-        )?;
-        let rows = stmt.query_map(params![up_to_day, min_day], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (day, facts) = row?;
-            out.push((day, serde_json::from_str::<SessionFacts>(&facts)?));
-        }
-        Ok(out)
+        // A settings change and a scan can come from different processes.
+        // Keep the retention check and write under the same SQLite write lock.
+        self.transaction(|| {
+            use rusqlite::OptionalExtension;
+            let mut facts = facts.clone();
+            if !self.settings()?.retain_prompts {
+                facts.prompts.clear();
+                facts.final_response = None;
+                facts.title = None;
+            }
+            let json = serde_json::to_string(&facts)?;
+            let prior: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT facts FROM sessions WHERE id=?1",
+                    params![facts.session_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if prior.as_deref() == Some(json.as_str()) {
+                // CASE compares pre-update hashes so metadata-only changes preserve queue state.
+                self.conn.execute(
+                    "UPDATE sessions SET content_hash=?2, updated_at=?3,
+                       evaluated_hash=CASE WHEN evaluated_hash=content_hash THEN ?2 ELSE evaluated_hash END
+                     WHERE id=?1",
+                    params![
+                        facts.session_id,
+                        content_hash,
+                        jiff::Timestamp::now().to_string()
+                    ],
+                )?;
+                return Ok(false);
+            }
+            self.upsert_session_json(&facts, day, content_hash, &json)?;
+            Ok(true)
+        })
     }
 
     pub fn insert_candidate(&self, c: &Candidate) -> Result<()> {
@@ -476,12 +490,11 @@ impl Store {
             Self::CANDIDATE_COLS
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows: Vec<Candidate> = stmt
+        let rows = stmt
             .query_map(params![day], Self::row_to_candidate)?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         for c in rows {
-            if c.session_ids.iter().any(|s| session_ids.contains(s)) {
+            if !c.session_ids.is_empty() && c.session_ids.iter().all(|s| session_ids.contains(s)) {
                 self.conn
                     .execute("DELETE FROM candidates WHERE id=?1", params![c.id])?;
             }
@@ -521,7 +534,7 @@ impl Store {
         self.conn.execute(
             "INSERT INTO dismissed_links(pair_key, dismissed_at) VALUES(?1,?2)
              ON CONFLICT(pair_key) DO NOTHING",
-            params![pair_key, chrono::Local::now().to_rfc3339()],
+            params![pair_key, jiff::Timestamp::now().to_string()],
         )?;
         Ok(())
     }
@@ -910,7 +923,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "zreport-legacy-{}-{}.db",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            jiff::Timestamp::now().as_nanosecond()
         ));
         {
             let conn = Connection::open(&path).unwrap();
@@ -958,11 +971,44 @@ mod tests {
     }
 
     #[test]
+    fn refresh_follows_overlapping_groups_and_stops_at_edited_cards() {
+        let store = Store::open(":memory:").unwrap();
+        let day = "2026-07-20";
+        for id in ["a", "b", "c", "d"] {
+            store.upsert_session(&session(id), day, "v1").unwrap();
+            store.mark_snapshots(&[(id.into(), "v1".into())]).unwrap();
+        }
+        for (id, members) in [("ab", ["a", "b"]), ("bc", ["b", "c"]), ("cd", ["c", "d"])] {
+            let mut card = candidate(id, day, "pending");
+            card.session_ids = members.into_iter().map(String::from).collect();
+            store.insert_candidate(&card).unwrap();
+        }
+        store
+            .edit_candidate("cd", Some(0), "Human title", "Human contribution", &[])
+            .unwrap();
+        store.upsert_session(&session("a"), day, "v2").unwrap();
+        let refreshed: Vec<_> = store
+            .pending_snapshots(day, day)
+            .unwrap()
+            .into_iter()
+            .map(|(_, facts, _)| facts.session_id)
+            .collect();
+        assert_eq!(refreshed, ["a", "b", "c"]);
+        store
+            .delete_pending_for_sessions(day, &["a".into()])
+            .unwrap();
+        assert_eq!(store.candidates_by_status("pending").unwrap().len(), 3);
+        store.delete_pending_for_sessions(day, &refreshed).unwrap();
+        assert_eq!(store.candidates_by_status("pending").unwrap().len(), 1);
+        assert_eq!(store.candidate("cd").unwrap().title, "Human title");
+    }
+
+    #[test]
     fn touching_a_transcript_does_not_re_queue_evaluated_work() {
         let store = Store::open(":memory:").unwrap();
         let window = || {
             store
-                .pending_sessions("2026-07-31", "2026-07-01")
+                .pending_snapshots("2026-07-01", "2026-07-31")
                 .unwrap()
                 .len()
         };
@@ -1001,7 +1047,7 @@ mod tests {
             .upsert_session_if_changed(&facts, "2026-07-20", "100:2")
             .unwrap());
 
-        let pending = store.pending_sessions("2026-07-31", "2026-07-01").unwrap();
+        let pending = store.pending_snapshots("2026-07-01", "2026-07-31").unwrap();
         assert_eq!(pending.len(), 1, "never evaluated, so it stays pending");
     }
 
@@ -1209,40 +1255,65 @@ mod tests {
     }
 
     #[test]
+    fn independent_settings_changes_preserve_privacy_and_fail_closed() {
+        let store = Store::open(":memory:").unwrap();
+        store
+            .patch_settings(&serde_json::json!({
+                "retain_prompts": false, "excluded_repos": ["/work"]
+            }))
+            .unwrap();
+        let latest = store
+            .patch_settings(&serde_json::json!({"zread_time":"19:30"}))
+            .unwrap();
+        assert!(!latest.retain_prompts);
+        assert_eq!(latest.excluded_repos, ["/work"]);
+        assert!(store
+            .patch_settings(&serde_json::json!({"zread_time":"25:00"}))
+            .is_err());
+        assert_eq!(store.settings().unwrap().zread_time, "19:30");
+        store.kv_set("settings", "{bad json").unwrap();
+        assert!(store.settings().is_err());
+        assert!(store
+            .patch_settings(&serde_json::json!({"scan_interval_min":30}))
+            .is_err());
+    }
+
+    #[test]
     fn auto_eligibility_uses_elapsed_time_throttle_and_cooldown() {
         let s = Store::open(":memory:").unwrap();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         assert!(!s.auto_due(now, true).unwrap());
         s.kv_set("read_initialized", "true").unwrap();
         s.kv_set(
             "last_successful_read_at",
-            &(now - chrono::Duration::hours(23)).to_rfc3339(),
+            &(now - jiff::SignedDuration::from_hours(23)).to_string(),
         )
         .unwrap();
         assert!(!s.auto_due(now, false).unwrap());
         s.kv_set(
             "last_successful_read_at",
-            &(now - chrono::Duration::hours(24)).to_rfc3339(),
+            &(now - jiff::SignedDuration::from_hours(24)).to_string(),
         )
         .unwrap();
         assert!(s.auto_due(now, true).unwrap());
         assert!(!s.auto_due(now, true).unwrap());
         assert!(s
-            .auto_due(now + chrono::Duration::minutes(15), true)
+            .auto_due(now + jiff::SignedDuration::from_mins(15), true)
             .unwrap());
         s.kv_set(
             "retry_after",
-            &(now + chrono::Duration::minutes(30)).to_rfc3339(),
+            &(now + jiff::SignedDuration::from_mins(30)).to_string(),
         )
         .unwrap();
         assert!(!s.auto_due(now, false).unwrap());
         assert!(s
-            .auto_due(now + chrono::Duration::minutes(30), false)
+            .auto_due(now + jiff::SignedDuration::from_mins(30), false)
             .unwrap());
-        let mut settings = s.settings();
-        settings.auto_catchup = false;
-        s.save_settings(&settings).unwrap();
-        assert!(!s.auto_due(now + chrono::Duration::days(1), false).unwrap());
+        s.patch_settings(&serde_json::json!({"auto_catchup":false}))
+            .unwrap();
+        assert!(!s
+            .auto_due(now + jiff::SignedDuration::from_hours(24), false)
+            .unwrap());
     }
 
     #[test]

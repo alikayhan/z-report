@@ -441,7 +441,7 @@ fn output_schema() -> Value {
     })
 }
 
-pub fn build_evidence_package(day: &str, sessions: &[SessionFacts]) -> Value {
+fn build_evidence_package(day: &str, sessions: &[SessionFacts], retain_prompts: bool) -> Value {
     json!({
         "date": day,
         "instructions": "Evidence collected locally from coding-agent sessions (Claude Code, Codex) and Git. Reference facts by their ref ids.",
@@ -449,14 +449,14 @@ pub fn build_evidence_package(day: &str, sessions: &[SessionFacts]) -> Value {
             "id": s.session_id,
             "ref": format!("session:{}", s.session_id),
             "agent": s.agent.label(),
-            "session_title": s.title,
+            "session_title": s.title.as_ref().filter(|_| retain_prompts),
             "cwd": s.cwd,
             "repo": s.repo_root,
             "branch": s.git_branch,
             "started": s.first_ts,
             "ended": s.last_ts,
-            "user_prompts": s.prompts,
-            "final_response_excerpt": s.final_response,
+            "user_prompts": if retain_prompts { s.prompts.as_slice() } else { &[] },
+            "final_response_excerpt": s.final_response.as_ref().filter(|_| retain_prompts),
             "files_changed": s.files_changed.iter().map(|f| json!({
                 "ref": format!("file:{}", f.path),
                 "path": f.path,
@@ -524,13 +524,9 @@ pub fn evaluate_day(
     busy: &EvaluatorGuard,
     day: &str,
     sessions: &[SessionFacts],
+    current_settings: impl Fn() -> Result<Settings>,
 ) -> Result<EvalResult> {
     let dir = run_dir(day)?;
-    let package = build_evidence_package(day, sessions);
-    std::fs::write(
-        dir.join("evidence.json"),
-        serde_json::to_string_pretty(&package)?,
-    )?;
     let job = Job {
         kind: JobKind::Evaluation,
         prompt: EVALUATOR_PROMPT,
@@ -538,7 +534,23 @@ pub fn evaluate_day(
     };
     let result = with_fallback(settings, |agent| {
         anyhow::ensure!(!busy.cancelled(), "Read cancelled");
-        let done = run(agent, settings, &job, &dir, busy)?;
+        // A read can span many minutes. Apply privacy changes to every day
+        // and to a fallback attempt even when the previous provider failed.
+        let current = current_settings()?;
+        anyhow::ensure!(
+            current.excluded_repos == settings.excluded_repos,
+            "Repository exclusions changed. Run a new read to rescan the remaining evidence."
+        );
+        let package = build_evidence_package(
+            day,
+            sessions,
+            current.retain_prompts && settings.retain_prompts,
+        );
+        std::fs::write(
+            dir.join("evidence.json"),
+            serde_json::to_vec_pretty(&package)?,
+        )?;
+        let done = run(agent, &current, &job, &dir, busy)?;
         let parsed: EvaluatorOutput = serde_json::from_value(done.output)
             .map_err(|e| anyhow!("output did not match contract: {e}"))?;
         Ok(EvalResult {
@@ -691,7 +703,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let pkg = build_evidence_package("2026-07-20", &[facts]);
+        let pkg = build_evidence_package("2026-07-20", &[facts], true);
         let s = pkg["sessions"][0].clone();
         assert_eq!(s["ref"], "session:abc");
         assert_eq!(s["agent"], "Claude Code");

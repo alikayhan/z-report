@@ -36,6 +36,8 @@ Releases are signed, notarized, and update in place after you confirm.
    your Git history. Work delegated to sub-agents counts as yours.
 2. **Z-read.** At the time you choose, the day's sessions are evaluated by your own Claude
    Code account, falling back to Codex. The first run backfills about two weeks.
+   Failed or interrupted daily reads can retry after 30 minutes. Cancelling a daily
+   read stops automatic daily retries for that day.
 3. **Confirm.** Review each card by click or keyboard (J/K, A approve, E edit, X discard).
    Work that spans several days is flagged as a merge suggestion. Nothing enters the
    journal without you.
@@ -65,8 +67,16 @@ no account, backend, analytics, or telemetry. Only two things leave your Mac:
   be turned off in Settings.
 - a daily check with GitHub for the latest release, carrying nothing about you or your work.
 
-The evaluator runs sandboxed: read-only tools, an ephemeral session, and a working
-directory holding only the evidence package.
+Turning off prompt excerpts clears stored session prompts, titles, and final responses.
+The setting applies to each remaining day and provider retry. It cannot recall an
+already submitted request or remove text from existing cards and journal entries.
+
+Repository exclusions use working directories and file paths from each transcript,
+including delegated work. Changing exclusions during a read stops the next submission
+until a new scan. Exclusions cannot detect sensitive text pasted into an allowed project.
+
+The evaluator uses read-only tools, an ephemeral session, and a working directory
+holding only the evidence package.
 
 ## Claude Code mod
 
@@ -102,17 +112,22 @@ If you added the archived `alikayhan/z-report-releases` marketplace before 0.3.0
 
 ## Development
 
-Requires Rust (stable), Node 20+, and the Claude Code or Codex CLI.
+Use stable Rust and Node 22.12+ on Apple Silicon. Install Claude Code or Codex for live evaluations.
 
 ```sh
-npm install
+npm ci
 npm run tauri dev      # run the app
 npm run dev            # UI only, in a browser against fixture data (src/mock.ts)
-cargo test --workspace # backend tests
+npm run build          # type-check and build the desktop frontend
+cargo test --locked --workspace # backend tests
 npm run mod:test       # engine tests plus the CLI integration suite
 npm run mod:check      # mod type check and hook tests
 npm run mod:package    # signed plugin and local marketplace, under dist/claude-code-mod/
 ```
+
+Pull requests run the frontend build, mod checks, Rust formatting and Clippy,
+workspace tests, CLI integration tests, and dependency checks on macOS. The CLI
+tests use a temporary database, fixture transcripts, and local stand-ins for both evaluators.
 
 - [Releasing](docs/releasing.md): versioning, the release workflow, and required secrets
 - [CLI and transcript contracts](docs/cli-contracts.md): what the app relies on from

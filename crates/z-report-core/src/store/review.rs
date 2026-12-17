@@ -68,7 +68,7 @@ impl Store {
             );
             let entry = JournalEntry::from_candidate(
                 &c,
-                chrono::Utc::now().to_rfc3339(),
+                jiff::Timestamp::now().to_string(),
                 edited || c.revision > 0,
             );
             self.insert_journal(&entry)?;
@@ -186,7 +186,24 @@ impl Store {
         from: &str,
         to: &str,
     ) -> Result<Vec<(String, SessionFacts, String)>> {
-        let mut stmt = self.conn.prepare("SELECT day,facts,content_hash FROM sessions WHERE day>=?1 AND day<=?2 AND content_hash<>evaluated_hash ORDER BY day,id")?;
+        // Re-evaluate the whole connected group, even when only one member
+        // changed. User-edited, restored and manually merged cards are protected.
+        let mut stmt = self.conn.prepare(
+            "WITH RECURSIVE members(day,card,session) AS (
+                 SELECT c.day,c.id,j.value
+                 FROM candidates c, json_each(c.session_ids) j
+                 WHERE c.status='pending' AND c.protected=0 AND c.day BETWEEN ?1 AND ?2
+             ), selected(day,id) AS (
+                 SELECT day,id FROM sessions
+                 WHERE day BETWEEN ?1 AND ?2 AND content_hash<>evaluated_hash
+                 UNION
+                 SELECT s.day,other.session FROM selected s
+                 JOIN members m ON m.session=s.id AND m.day=s.day
+                 JOIN members other ON other.card=m.card
+             )
+             SELECT day,facts,content_hash FROM sessions JOIN selected USING(day,id)
+             ORDER BY day,id",
+        )?;
         let rows = stmt.query_map(params![from, to], |r| {
             Ok((
                 r.get::<_, String>(0)?,

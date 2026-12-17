@@ -84,7 +84,9 @@ pub fn run() {
                 let Some(busy) = state.lifecycle.begin_probe() else {
                     return;
                 };
-                let settings = state.store.lock().unwrap().settings();
+                let Ok(settings) = state.store.lock().unwrap().settings() else {
+                    return;
+                };
                 let availability = evaluator::probe(&settings, &busy);
                 *detect.state::<AppState>().availability.lock().unwrap() = availability;
                 let _ = detect.emit("zr:refresh", ());

@@ -1,4 +1,4 @@
-use z_report_core::pipeline;
+use z_report_core::{engine, pipeline};
 use z_report_lib::evaluator;
 use z_report_lib::models::SessionFacts;
 use z_report_lib::store::Store;
@@ -6,13 +6,22 @@ use z_report_lib::store::Store;
 fn main() -> anyhow::Result<()> {
     let day = std::env::args()
         .nth(1)
-        .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
-    let store = Store::open_default()?;
-    let settings = store.settings();
-    let sessions: Vec<SessionFacts> = store
-        .pending_sessions(&day, &day)?
+        .unwrap_or_else(z_report_core::engine::today);
+    let engine = engine::Engine::new(Store::open_default()?);
+    let mut guard = engine.lifecycle.begin_evaluation().unwrap();
+    guard.attach_lock(engine::lock(&engine.store.lock().unwrap(), "read")?);
+    let mut pending = engine::scan_pending(&engine, &day, &day)?;
+    anyhow::ensure!(
+        pending.outcome.complete,
+        "{}",
+        pending.outcome.diagnostics.join("; ")
+    );
+    let sessions: Vec<SessionFacts> = pending
+        .days
+        .remove(&day)
+        .unwrap_or_default()
         .into_iter()
-        .map(|(_, f)| f)
+        .map(|(facts, _)| facts)
         .filter(SessionFacts::has_substance)
         .collect();
     eprintln!(
@@ -23,10 +32,9 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let lifecycle = z_report_lib::lifecycle::Lifecycle::default();
-    let mut claude = lifecycle.begin_evaluation().unwrap();
-    claude.attach_lock(z_report_core::engine::lock(&store, "read")?);
-    let result = evaluator::evaluate_day(&settings, &claude, &day, &sessions)?;
+    let result = evaluator::evaluate_day(&pending.settings, &guard, &day, &sessions, || {
+        engine.store.lock().unwrap().settings()
+    })?;
     eprintln!(
         "served by {} — ${:.2}, {} turns, {:.0}s",
         result.model.as_deref().unwrap_or("?"),

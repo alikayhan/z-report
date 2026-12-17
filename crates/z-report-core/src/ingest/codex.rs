@@ -155,14 +155,43 @@ fn discover_in(
         .collect()
 }
 
-pub(super) fn parse(file: &DiscoveredFile, mut facts: SessionFacts) -> Result<SessionFacts> {
-    each_record(file, |record, delegated| {
-        absorb_record(&mut facts, record, delegated)
+pub(super) fn parse(
+    file: &DiscoveredFile,
+    mut facts: SessionFacts,
+    settings: &Settings,
+) -> Result<(SessionFacts, String)> {
+    let mut scope = super::Scope::new(settings);
+    let digest = each_record(file, |record, source| {
+        let payload = &record["payload"];
+        let cwd = match record["type"].as_str() {
+            Some("session_meta") if source == 0 && payload["id"] != file.session_id => return,
+            Some("session_meta" | "turn_context") => payload["cwd"].as_str(),
+            _ => None,
+        };
+        if !scope.allows(source, cwd) {
+            return;
+        }
+        if payload["item"]["cwd"]
+            .as_str()
+            .is_some_and(|path| settings.excludes_path(path))
+        {
+            scope.redacted = true;
+            return;
+        }
+        absorb_record(&mut facts, record, source > 0, &mut scope)
     })?;
-    Ok(facts)
+    if scope.redacted {
+        facts.title = None;
+    }
+    Ok((facts, digest))
 }
 
-fn absorb_record(facts: &mut SessionFacts, record: &Value, delegated: bool) {
+fn absorb_record(
+    facts: &mut SessionFacts,
+    record: &Value,
+    delegated: bool,
+    scope: &mut super::Scope,
+) {
     let payload = &record["payload"];
     let kind = record["type"].as_str();
     let timestamp = record["timestamp"].as_str();
@@ -179,7 +208,7 @@ fn absorb_record(facts: &mut SessionFacts, record: &Value, delegated: bool) {
             }
         }
         Some("event_msg") if payload["type"].as_str() == Some("item_completed") => {
-            absorb_item(facts, &payload["item"], timestamp, delegated)
+            absorb_item(facts, &payload["item"], timestamp, delegated, scope)
         }
         _ => {}
     }
@@ -201,12 +230,18 @@ fn absorb_meta(facts: &mut SessionFacts, meta: &Value) {
     }
 }
 
-fn absorb_item(facts: &mut SessionFacts, item: &Value, timestamp: Option<&str>, delegated: bool) {
+fn absorb_item(
+    facts: &mut SessionFacts,
+    item: &Value,
+    timestamp: Option<&str>,
+    delegated: bool,
+    scope: &mut super::Scope,
+) {
     match item["type"].as_str() {
         Some("UserMessage") if !delegated => absorb_prompt(facts, item),
         Some("AgentMessage") if !delegated => absorb_response(facts, item),
         Some("CommandExecution") => absorb_command(facts, item, timestamp, delegated),
-        Some("FileChange") => absorb_file_change(facts, item, delegated),
+        Some("FileChange") => absorb_file_change(facts, item, delegated, scope),
         Some("McpToolCall") => absorb_mcp_call(facts, item, timestamp, delegated),
         _ => {}
     }
@@ -252,10 +287,10 @@ fn absorb_command(
     else {
         return;
     };
-    let ok = match item["exit_code"].as_i64() {
-        Some(code) => code == 0,
-        None => item["status"].as_str() != Some("failed"),
-    };
+    let ok = item["exit_code"].as_i64() == Some(0)
+        && item["status"]
+            .as_str()
+            .is_none_or(|status| status == "completed");
     let fact = CommandFact {
         ok,
         ..command_fact(
@@ -269,14 +304,22 @@ fn absorb_command(
     facts.commands.push(fact);
 }
 
-fn absorb_file_change(facts: &mut SessionFacts, item: &Value, delegated: bool) {
-    if item["status"].as_str() == Some("failed") {
+fn absorb_file_change(
+    facts: &mut SessionFacts,
+    item: &Value,
+    delegated: bool,
+    scope: &mut super::Scope,
+) {
+    if item["status"].as_str() != Some("completed") {
         return;
     }
     let Some(changes) = item["changes"].as_object() else {
         return;
     };
     for path in changes.keys() {
+        if !scope.allows_file(path) {
+            continue;
+        }
         let path = path.strip_prefix("file://").unwrap_or(path);
         record_file_change(facts, path, "apply_patch", delegated);
     }
@@ -291,7 +334,7 @@ fn absorb_mcp_call(
     let (Some(server), Some(tool)) = (item["server"].as_str(), item["tool"].as_str()) else {
         return;
     };
-    let ok = item["status"].as_str() != Some("failed")
+    let ok = item["status"].as_str() == Some("completed")
         && item["result"]["isError"].as_bool() != Some(true);
     let mut action = external_action(
         &facts.session_id,
@@ -344,7 +387,15 @@ mod tests {
                 vec![],
             )
             .unwrap();
-        crate::ingest::parse_transcript(&file, retain_prompts).unwrap()
+        crate::ingest::parse_transcript(
+            &file,
+            &Settings {
+                retain_prompts,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .0
     }
 
     fn thread_lines() -> Vec<String> {
@@ -365,6 +416,72 @@ mod tests {
             item("2026-08-23T10:50:00.000Z", r#"{"type":"AgentMessage","id":"m2","content":[{"type":"Text","text":"Updated the release workflow and the Cask."}],"phase":"final_answer"}"#),
             r#"{"timestamp":"2026-08-23T10:51:00.000Z","type":"compacted","payload":{"message":"","replacement_history":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Check this branch against the Homebrew issue"}]}]}}"#.into(),
         ]
+    }
+
+    #[test]
+    fn filters_mixed_threads_and_delegated_evidence_before_aggregation() {
+        let ts = "2026-08-23T10:46:00Z";
+        let parent = write(
+            "mixed",
+            "parent.jsonl",
+            &[
+                meta(SESSION, "/tmp/private repo", "secret", ""),
+                item(
+                    ts,
+                    r#"{"type":"UserMessage","content":[{"text":"private prompt"}]}"#,
+                ),
+                r#"{"type":"turn_context","payload":{"cwd":"/tmp/open"}}"#.into(),
+                item(
+                    ts,
+                    r#"{"type":"UserMessage","content":[{"text":"allowed prompt"}]}"#,
+                ),
+                item(
+                    ts,
+                    r#"{"type":"CommandExecution","command":["secret"],"cwd":"file:///tmp/private%20repo","exit_code":0}"#,
+                ),
+                item(
+                    ts,
+                    r#"{"type":"FileChange","status":"completed","changes":{"file:///tmp/private%20repo/secret":{},"../private repo/hidden":{},"ok.rs":{}}}"#,
+                ),
+                item(
+                    ts,
+                    r#"{"type":"FileChange","status":"failed","changes":{"/tmp/open/failed.rs":{}}}"#,
+                ),
+            ],
+        );
+        let child = write(
+            "mixed",
+            "child.jsonl",
+            &[
+                meta("child", "/tmp/private repo", "secret", ""),
+                item(
+                    ts,
+                    r#"{"type":"CommandExecution","command":["hidden"],"exit_code":0}"#,
+                ),
+            ],
+        );
+        let file = Discovery::default()
+            .describe(
+                Agent::Codex,
+                parent,
+                SESSION.into(),
+                Some("private title".into()),
+                vec![child],
+            )
+            .unwrap();
+        let settings = Settings {
+            excluded_repos: vec!["/tmp/private repo".into()],
+            retain_prompts: true,
+            ..Settings::default()
+        };
+        let (facts, _) = crate::ingest::parse_transcript(&file, &settings).unwrap();
+        assert_eq!(facts.title.as_deref(), Some("allowed prompt"));
+        assert_eq!(facts.prompts, ["allowed prompt"]);
+        assert_eq!(facts.cwd.as_deref(), Some("/tmp/open"));
+        assert!(facts.git_branch.is_none());
+        assert!(facts.commands.is_empty());
+        assert_eq!(facts.files_changed.len(), 1);
+        assert_eq!(facts.files_changed[0].path, "ok.rs");
     }
 
     #[test]
@@ -556,7 +673,9 @@ mod tests {
         );
         assert!(found[1].delegates.is_empty());
 
-        let facts = crate::ingest::parse_transcript(parent, true).unwrap();
+        let facts = crate::ingest::parse_transcript(parent, &Settings::default())
+            .unwrap()
+            .0;
         assert_eq!(facts.prompts.len(), 1, "only the parent's prompts count");
         assert_eq!(facts.cwd.as_deref(), Some("/tmp/repo"));
         let delegated: Vec<(&str, bool)> = facts

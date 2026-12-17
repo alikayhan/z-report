@@ -47,27 +47,49 @@ struct Parse {
     facts: SessionFacts,
     commands: Vec<(String, CommandFact)>,
     actions: Vec<(String, ExternalAction)>,
+    edits: Vec<(String, String, String, bool)>,
     results: HashMap<String, bool>,
+    source: usize,
     pr_urls: HashSet<String>,
 }
 
 // Transcript JSONL is undocumented; unknown records and missing fields are ignored.
-pub(super) fn parse(file: &DiscoveredFile, facts: SessionFacts) -> Result<SessionFacts> {
+pub(super) fn parse(
+    file: &DiscoveredFile,
+    facts: SessionFacts,
+    settings: &Settings,
+) -> Result<(SessionFacts, String)> {
     let mut p = Parse {
         facts,
         ..Default::default()
     };
-    each_record(file, |record, _| absorb_record(&mut p, record))?;
+    let mut scope = super::Scope::new(settings);
+    let digest = each_record(file, |record, source| {
+        if scope.allows(source, record["cwd"].as_str()) {
+            p.source = source;
+            absorb_record(&mut p, record, &mut scope);
+        }
+    })?;
+    // Generated titles describe the opening prompt, which may have been excluded.
+    if scope.redacted {
+        p.facts.title = None;
+    }
 
     let Parse {
         mut facts,
         commands,
         actions,
+        edits,
         results,
         ..
     } = p;
-    // Missing tool results carry no evidence of failure.
-    let succeeded = |id: &str| results.get(id).copied().unwrap_or(true);
+    // A request alone is not proof of success. Match results within their source file.
+    let succeeded = |id: &str| results.get(id) == Some(&true);
+    for (id, path, tool, delegated) in edits {
+        if succeeded(&id) {
+            record_file_change(&mut facts, &path, &tool, delegated);
+        }
+    }
     facts.commands = commands
         .into_iter()
         .map(|(id, mut c)| {
@@ -82,19 +104,19 @@ pub(super) fn parse(file: &DiscoveredFile, facts: SessionFacts) -> Result<Sessio
             a
         })
         .collect();
-    Ok(facts)
+    Ok((facts, digest))
 }
 
-fn absorb_record(p: &mut Parse, record: &Value) {
+fn absorb_record(p: &mut Parse, record: &Value, scope: &mut super::Scope) {
     match record["type"].as_str() {
-        Some("ai-title") => {
+        Some("ai-title") if p.source == 0 => {
             if let Some(title) = record["aiTitle"].as_str().and_then(clean_title) {
                 p.facts.title = Some(title);
             }
         }
         Some("pr-link") => absorb_pr_link(p, record),
         Some(kind @ ("user" | "assistant")) => {
-            let delegated = record["isSidechain"].as_bool() == Some(true);
+            let delegated = p.source > 0 || record["isSidechain"].as_bool() == Some(true);
             if let Some(timestamp) = record["timestamp"].as_str() {
                 update_timestamps(&mut p.facts, timestamp);
             }
@@ -104,7 +126,7 @@ fn absorb_record(p: &mut Parse, record: &Value) {
             if kind == "user" {
                 absorb_user(p, record, delegated);
             } else {
-                absorb_assistant(p, record, delegated);
+                absorb_assistant(p, record, delegated, scope);
             }
         }
         _ => {}
@@ -169,21 +191,25 @@ fn absorb_user(p: &mut Parse, record: &Value, delegated: bool) {
     for block in blocks {
         if block["type"].as_str() == Some("tool_result") {
             if let Some(id) = block["tool_use_id"].as_str() {
-                p.results
-                    .insert(id.to_owned(), block["is_error"].as_bool() != Some(true));
+                p.results.insert(
+                    format!("{}:{id}", p.source),
+                    block["is_error"].as_bool() != Some(true),
+                );
             }
         }
     }
 }
 
-fn absorb_assistant(p: &mut Parse, record: &Value, delegated: bool) {
+fn absorb_assistant(p: &mut Parse, record: &Value, delegated: bool, scope: &mut super::Scope) {
     let Some(blocks) = record["message"]["content"].as_array() else {
         return;
     };
     for block in blocks {
         match block["type"].as_str() {
             Some("text") => absorb_response(p, block, delegated),
-            Some("tool_use") => absorb_tool_use(p, block, record["timestamp"].as_str(), delegated),
+            Some("tool_use") => {
+                absorb_tool_use(p, block, record["timestamp"].as_str(), delegated, scope)
+            }
             _ => {}
         }
     }
@@ -195,13 +221,22 @@ fn absorb_response(p: &mut Parse, block: &Value, delegated: bool) {
     }
 }
 
-fn absorb_tool_use(p: &mut Parse, block: &Value, timestamp: Option<&str>, delegated: bool) {
+fn absorb_tool_use(
+    p: &mut Parse,
+    block: &Value,
+    timestamp: Option<&str>,
+    delegated: bool,
+    scope: &mut super::Scope,
+) {
+    let Some(id) = block["id"].as_str() else {
+        return;
+    };
+    let id = format!("{}:{id}", p.source);
     let name = block["name"].as_str().unwrap_or("");
     let input = &block["input"];
     match name {
         "Bash" => {
-            let (Some(id), Some(command)) = (block["id"].as_str(), input["command"].as_str())
-            else {
+            let Some(command) = input["command"].as_str() else {
                 return;
             };
             let fact = command_fact(
@@ -211,22 +246,23 @@ fn absorb_tool_use(p: &mut Parse, block: &Value, timestamp: Option<&str>, delega
                 timestamp,
                 delegated,
             );
-            p.commands.push((id.to_owned(), fact));
+            p.commands.push((id, fact));
         }
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
             let Some(path) = input["file_path"].as_str() else {
                 return;
             };
-            record_file_change(&mut p.facts, path, name, delegated);
+            if !scope.allows_file(path) {
+                return;
+            }
+            p.edits
+                .push((id, path.to_owned(), name.to_owned(), delegated));
         }
         _ => {
             let Some((server, tool)) = name
                 .strip_prefix("mcp__")
                 .and_then(|rest| rest.split_once("__"))
             else {
-                return;
-            };
-            let Some(id) = block["id"].as_str() else {
                 return;
             };
             let action = external_action(
@@ -237,7 +273,7 @@ fn absorb_tool_use(p: &mut Parse, block: &Value, timestamp: Option<&str>, delega
                 timestamp,
                 delegated,
             );
-            p.actions.push((id.to_owned(), action));
+            p.actions.push((id, action));
         }
     }
 }
@@ -263,7 +299,14 @@ mod tests {
                 delegates,
             )
             .expect("fixture exists");
-        crate::ingest::parse_transcript(&file, retain_prompts)
+        crate::ingest::parse_transcript(
+            &file,
+            &Settings {
+                retain_prompts,
+                ..Default::default()
+            },
+        )
+        .map(|(facts, _)| facts)
     }
 
     #[test]
@@ -279,6 +322,7 @@ mod tests {
             r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo test"}}]},"timestamp":"2026-07-20T10:01:00.000Z"}"#,
             r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":false}]},"timestamp":"2026-07-20T10:02:00.000Z"}"#,
             r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t2","name":"Edit","input":{"file_path":"/tmp/repo/src/auth.rs"}}]},"timestamp":"2026-07-20T10:03:00.000Z"}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","is_error":false}]}}"#,
             r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Fixed the login bug and tests pass."}]},"timestamp":"2026-07-20T10:04:00.000Z"}"#,
         ];
         std::fs::write(&p, lines.join("\n")).unwrap();
@@ -297,10 +341,10 @@ mod tests {
             Some("Fixed the login bug and tests pass.")
         );
         assert_eq!(session_day(&facts).unwrap(), {
-            let dt = chrono::DateTime::parse_from_rfc3339("2026-07-20T10:04:00.000Z").unwrap();
-            dt.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d")
-                .to_string()
+            let dt = "2026-07-20T10:04:00.000Z"
+                .parse::<jiff::Timestamp>()
+                .unwrap();
+            crate::calendar::local_time(dt).date().to_string()
         });
     }
 
@@ -315,6 +359,7 @@ mod tests {
             [
                 r#"{"type":"user","message":{"role":"user","content":"Review the diff"},"timestamp":"2026-07-20T10:00:00.000Z","cwd":"/tmp/repo","gitBranch":"main","origin":{"kind":"human"}}"#,
                 r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Edit","input":{"file_path":"/tmp/repo/src/a.rs"}}]},"timestamp":"2026-07-20T10:01:00.000Z"}"#,
+                r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":false}]}}"#,
                 r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Review complete."}]},"timestamp":"2026-07-20T10:30:00.000Z"}"#,
             ]
             .join("\n"),
@@ -327,6 +372,7 @@ mod tests {
                 r#"{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"cargo test --all"}}]},"timestamp":"2026-07-20T10:03:00.000Z"}"#,
                 r#"{"type":"user","isSidechain":true,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","is_error":false}]},"timestamp":"2026-07-20T10:04:00.000Z"}"#,
                 r#"{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":[{"type":"tool_use","id":"t3","name":"Edit","input":{"file_path":"/tmp/repo/src/a.rs"}},{"type":"tool_use","id":"t4","name":"Write","input":{"file_path":"/tmp/repo/src/b.rs"}}]},"timestamp":"2026-07-20T10:05:00.000Z"}"#,
+                r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t3","is_error":false},{"type":"tool_result","tool_use_id":"t4","is_error":false}]}}"#,
                 r#"{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":[{"type":"text","text":"Delegate summary."}]},"timestamp":"2026-07-20T10:06:00.000Z"}"#,
             ]
             .join("\n"),
@@ -366,7 +412,7 @@ mod tests {
         std::fs::write(&parent, "").unwrap();
         std::fs::write(
             subagents.join("agent-a1.jsonl"),
-            r#"{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Write","input":{"file_path":"/tmp/repo/src/c.rs"}}]},"timestamp":"2026-07-20T10:05:00.000Z"}"#,
+            [r#"{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Write","input":{"file_path":"/tmp/repo/src/c.rs"}}]},"timestamp":"2026-07-20T10:05:00.000Z"}"#, r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":false}]}}"#].join("\n"),
         )
         .unwrap();
 
@@ -424,7 +470,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             subagents.join("agent-a1.jsonl"),
-            r#"{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":[{"type":"tool_use","id":"t5","name":"mcp__claude_ai_Atlassian__editJiraIssue","input":{}}]},"timestamp":"2026-07-20T10:06:00.000Z"}"#,
+            [r#"{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":[{"type":"tool_use","id":"t5","name":"mcp__claude_ai_Atlassian__editJiraIssue","input":{}}]},"timestamp":"2026-07-20T10:06:00.000Z"}"#, r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t5","is_error":false}]}}"#].join("\n"),
         )
         .unwrap();
 
@@ -499,10 +545,11 @@ mod tests {
         assert_eq!(
             session_day(&facts),
             Some(
-                chrono::DateTime::parse_from_rfc3339("2026-07-21T00:06:00.000Z")
+                "2026-07-21T00:06:00.000Z"
+                    .parse::<jiff::Timestamp>()
                     .unwrap()
-                    .with_timezone(&chrono::Local)
-                    .format("%Y-%m-%d")
+                    .to_zoned_datetime(jiff::tz::TimeZone::system())
+                    .date()
                     .to_string()
             )
         );

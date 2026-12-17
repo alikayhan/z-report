@@ -101,9 +101,9 @@ fn gap_days(a: &MatchFacts, b: &MatchFacts) -> Option<i64> {
     let (a_start, a_end) = (calendar::parse(&a.day)?, calendar::parse(&a.day_end)?);
     let (b_start, b_end) = (calendar::parse(&b.day)?, calendar::parse(&b.day_end)?);
     Some(if a_end < b_start {
-        (b_start - a_end).num_days()
+        b_start.duration_since(a_end).as_secs() / 86_400
     } else if b_end < a_start {
-        (a_start - b_end).num_days()
+        a_start.duration_since(b_end).as_secs() / 86_400
     } else {
         0
     })

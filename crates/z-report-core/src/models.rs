@@ -322,15 +322,44 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub fn excludes_path(&self, path: &str) -> bool {
+        if self.excluded_repos.is_empty() {
+            return false;
+        }
+        let decoded;
+        let path = if let Some(uri) = path.strip_prefix("file://") {
+            decoded = percent_encoding::percent_decode_str(uri).decode_utf8_lossy();
+            decoded.as_ref()
+        } else {
+            path
+        };
+        let path = std::path::Path::new(path);
+        if self.excluded_repos.iter().any(|dir| path.starts_with(dir)) {
+            return true;
+        }
+        // Handle aliases and ".." even when the changed file has been deleted.
+        fn resolve(path: &std::path::Path) -> std::path::PathBuf {
+            let mut out = std::path::PathBuf::new();
+            for component in path.components() {
+                if component == std::path::Component::ParentDir {
+                    out.pop();
+                } else {
+                    out.push(component);
+                }
+            }
+            path.canonicalize().unwrap_or(out)
+        }
+        let resolved = resolve(path);
+        self.excluded_repos
+            .iter()
+            .any(|dir| resolved.starts_with(resolve(dir.as_ref())))
+    }
+
     pub fn excludes(&self, facts: &SessionFacts) -> bool {
         [facts.repo_root.as_deref(), facts.cwd.as_deref()]
             .into_iter()
             .flatten()
-            .any(|path| {
-                self.excluded_repos
-                    .iter()
-                    .any(|excluded| std::path::Path::new(path).starts_with(excluded))
-            })
+            .any(|path| self.excludes_path(path))
     }
 }
 

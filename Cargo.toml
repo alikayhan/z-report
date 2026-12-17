@@ -3,6 +3,9 @@ members = ["crates/z-report-core", "crates/z-report-cli", "src-tauri"]
 default-members = ["crates/z-report-core", "crates/z-report-cli"]
 resolver = "2"
 
+[workspace.dependencies]
+jiff = "1"
+
 [profile.release]
 strip = true
 lto = true

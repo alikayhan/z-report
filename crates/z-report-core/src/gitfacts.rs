@@ -99,8 +99,9 @@ pub fn correlate(facts: &mut SessionFacts) {
         return;
     };
     // Widen window slightly: commits usually land minutes after the session's last message.
-    let until = chrono::DateTime::parse_from_rfc3339(&last)
-        .map(|t| (t + chrono::Duration::hours(2)).to_rfc3339())
+    let until = last
+        .parse::<jiff::Timestamp>()
+        .map(|t| (t + jiff::SignedDuration::from_hours(2)).to_string())
         .unwrap_or(last);
     facts.commits = commits_in_window(&repo, &first, &until);
 }

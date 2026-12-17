@@ -1,0 +1,59 @@
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-apple-darwin
+
+      - name: Check dependencies for Apple Silicon
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          npm audit
+          package=cargo-deny-0.22.3-aarch64-apple-darwin
+          archive="$RUNNER_TEMP/$package.tar.gz"
+          curl -fsSL --retry 3 "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/$package.tar.gz" -o "$archive"
+          echo "be9bf38764d7b87998a27cd1897e507161bd6ac18fca12609cb292b6853ba4c9  $archive" | shasum -a 256 -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" "$package/cargo-deny"
+          "$RUNNER_TEMP/$package/cargo-deny" --locked --workspace --target aarch64-apple-darwin check advisories
+
+      - name: Build frontend and test Claude Code mod
+        run: |
+          npm ci
+          npm run build
+          npm run mod:check
+
+      - name: Check Rust workspace
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+
+      - name: Test CLI and worker processes
+        run: |
+          cargo build --locked -p z-report-cli
+          python3 crates/z-report-cli/tests/integration.py

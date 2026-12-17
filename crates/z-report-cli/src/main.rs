@@ -22,7 +22,7 @@ fn start(engine: &Engine, owner: &str, automatic: bool, interactive: bool) -> Re
     if automatic
         && (!interactive
             || std::env::var_os("Z_REPORT_EVALUATOR").is_some()
-            || !store.auto_due(chrono::Utc::now(), true)?)
+            || !store.auto_due(jiff::Timestamp::now(), true)?)
     {
         return Ok(json!(null));
     }
@@ -36,7 +36,7 @@ fn start(engine: &Engine, owner: &str, automatic: bool, interactive: bool) -> Re
         &id,
         if automatic { "auto" } else { "xread" },
         owner,
-        &chrono::Utc::now().to_rfc3339(),
+        &jiff::Timestamp::now().to_string(),
     )?;
     let dir = store
         .path
@@ -120,7 +120,7 @@ fn run() -> Result<Value> {
                 &id,
                 "xread",
                 "cli",
-                &chrono::Utc::now().to_rfc3339(),
+                &jiff::Timestamp::now().to_string(),
             )?;
             let read = engine::run_read(&engine, &id, false, &|r| {
                 eprintln!("{}: {}", r.status, r.message)

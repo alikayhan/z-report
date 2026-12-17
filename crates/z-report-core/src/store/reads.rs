@@ -1,5 +1,8 @@
 use super::*;
 use crate::engine::{ReadCycle, ScanOutcome};
+use jiff::{SignedDuration, Timestamp};
+
+const RETRY_DELAY: SignedDuration = SignedDuration::from_mins(30);
 
 impl Store {
     pub fn recover_reads(&self) -> Result<()> {
@@ -7,11 +10,23 @@ impl Store {
             return Ok(());
         };
         self.transaction(|| {
-            let now=chrono::Utc::now();
-            let recovered=self.conn.execute("UPDATE read_cycles SET status='interrupted',finished_at=?1,message='Previous owner stopped; unfinished evidence remains pending' WHERE status='running' OR (status='queued' AND started_at<?2)",params![now.to_rfc3339(),(now-chrono::Duration::seconds(10)).to_rfc3339()])?;
+            let now = Timestamp::now();
+            let recovered = self.conn.execute(
+                "UPDATE read_cycles SET status='interrupted', finished_at=?1,
+                   message='Previous owner stopped; unfinished evidence remains pending'
+                 WHERE status='running' OR (status='queued' AND started_at<?2)",
+                params![
+                    now.to_string(),
+                    (now - SignedDuration::from_secs(10)).to_string()
+                ],
+            )?;
             if recovered > 0 {
-                self.kv_set("retry_after", &(now+chrono::Duration::minutes(30)).to_rfc3339())?;
-                self.conn.execute("UPDATE eval_runs SET status='error',finished_at=?1,error='Read interrupted' WHERE status='running'", [now.to_rfc3339()])?;
+                self.kv_set("retry_after", &(now + RETRY_DELAY).to_string())?;
+                self.conn.execute(
+                    "UPDATE eval_runs SET status='error', finished_at=?1, error='Read interrupted'
+                     WHERE status='running'",
+                    [now.to_string()],
+                )?;
             }
             Ok(())
         })
@@ -51,10 +66,25 @@ impl Store {
     pub fn activate_read(&self, id: &str) -> Result<()> {
         self.transaction(|| {
             // Caller holds the OS lock, so any older running owner has stopped.
-            self.conn.execute("UPDATE read_cycles SET status='interrupted', finished_at=?2, message='Previous owner stopped; unfinished evidence remains pending' WHERE status='running' AND id<>?1", params![id,chrono::Utc::now().to_rfc3339()])?;
-            self.conn.execute("UPDATE eval_runs SET status='error',finished_at=?1,error='Read interrupted' WHERE status='running'", [chrono::Utc::now().to_rfc3339()])?;
-            anyhow::ensure!(self.conn.execute("UPDATE read_cycles SET status='running',message='Scanning local evidence' WHERE id=?1 AND status='queued'", [id])? == 1,"Read is no longer queued");
-            self.kv_set("last_read_attempt_at", &chrono::Utc::now().to_rfc3339())
+            let now = Timestamp::now().to_string();
+            self.conn.execute(
+                "UPDATE read_cycles SET status='interrupted', finished_at=?2,
+                   message='Previous owner stopped; unfinished evidence remains pending'
+                 WHERE status='running' AND id<>?1",
+                params![id, now],
+            )?;
+            self.conn.execute(
+                "UPDATE eval_runs SET status='error', finished_at=?1, error='Read interrupted'
+                 WHERE status='running'",
+                [&now],
+            )?;
+            let changed = self.conn.execute(
+                "UPDATE read_cycles SET status='running', message='Scanning local evidence'
+                 WHERE id=?1 AND status='queued'",
+                [id],
+            )?;
+            anyhow::ensure!(changed == 1, "Read is no longer queued");
+            self.kv_set("last_read_attempt_at", &now)
         })
     }
 
@@ -68,23 +98,36 @@ impl Store {
 
     pub fn finish_read(&self, id: &str, status: &str, message: &str) -> Result<()> {
         self.transaction(|| {
-            let now = chrono::Utc::now();
+            let now = Timestamp::now();
             self.conn.execute(
                 "UPDATE read_cycles SET status=?2,message=?3,finished_at=?4 WHERE id=?1",
-                params![id, status, message, now.to_rfc3339()],
+                params![id, status, message, now.to_string()],
             )?;
-            if matches!(status,"failed"|"cancelled"|"interrupted") {
-                self.conn.execute("UPDATE eval_runs SET status='error',finished_at=?2,error=?3 WHERE cycle_id=?1 AND status='running'",params![id,now.to_rfc3339(),message])?;
+            let unfinished = matches!(status, "failed" | "cancelled" | "interrupted");
+            if unfinished {
+                self.conn.execute(
+                    "UPDATE eval_runs SET status='error', finished_at=?2, error=?3
+                     WHERE cycle_id=?1 AND status='running'",
+                    params![id, now.to_string(), message],
+                )?;
+            }
+            // Only a finished scheduled read consumes its day. Respect an
+            // explicit cancellation, but let failed/interrupted reads retry.
+            if matches!(status, "completed" | "cancelled") {
+                if let Some(read) = self.read_cycle(Some(id))?.filter(|r| r.origin == "zread") {
+                    let started = read.started_at.parse::<Timestamp>()?;
+                    self.kv_set(
+                        "last_zread_day",
+                        &crate::calendar::local_time(started).date().to_string(),
+                    )?;
+                }
             }
             if status == "completed" {
-                self.kv_set("last_successful_read_at", &now.to_rfc3339())?;
+                self.kv_set("last_successful_read_at", &now.to_string())?;
                 self.kv_set("read_initialized", "true")?;
                 self.kv_delete("retry_after")?;
-            } else if matches!(status, "failed" | "cancelled" | "interrupted") {
-                self.kv_set(
-                    "retry_after",
-                    &(now + chrono::Duration::minutes(30)).to_rfc3339(),
-                )?;
+            } else if unfinished {
+                self.kv_set("retry_after", &(now + RETRY_DELAY).to_string())?;
             }
             Ok(())
         })
@@ -93,7 +136,7 @@ impl Store {
     pub fn heartbeat_read(&self, id: &str, owner: &str) -> Result<()> {
         let changed = self.conn.execute(
             "UPDATE read_cycles SET heartbeat_at=?3 WHERE id=?1 AND owner=?2 AND status IN ('queued','running')",
-            params![id, owner, chrono::Utc::now().to_rfc3339()],
+            params![id, owner, Timestamp::now().to_string()],
         )?;
         if changed == 0 {
             let matches: bool = self.conn.query_row(
@@ -119,36 +162,116 @@ impl Store {
         )?;
         Ok(cancel
             || (leased
-                && chrono::Utc::now()
-                    .signed_duration_since(chrono::DateTime::parse_from_rfc3339(&heartbeat)?)
-                    > chrono::Duration::seconds(15)))
+                && Timestamp::now().duration_since(heartbeat.parse::<Timestamp>()?)
+                    > SignedDuration::from_secs(15)))
     }
 
-    pub fn auto_due(&self, now: chrono::DateTime<chrono::Utc>, throttle: bool) -> Result<bool> {
+    pub fn scheduled_due(&self, now: Timestamp) -> Result<bool> {
+        let local = crate::calendar::local_time(now);
+        let day = local.date().to_string();
+        let Some(last) = self.kv_get("last_zread_day") else {
+            // First launch must not trigger immediate model usage.
+            self.kv_set("last_zread_day", &day)?;
+            return Ok(false);
+        };
+        if last == day
+            || self
+                .kv_get("retry_after")
+                .and_then(|s| s.parse::<Timestamp>().ok())
+                .is_some_and(|retry| retry > now)
+        {
+            return Ok(false);
+        }
+        let due = jiff::civil::Time::strptime("%H:%M", &self.settings()?.zread_time)?;
+        Ok(local.time() >= due)
+    }
+
+    pub fn auto_due(&self, now: Timestamp, throttle: bool) -> Result<bool> {
         self.transaction(|| {
-            if !self.settings().auto_catchup
+            if !self.settings()?.auto_catchup
                 || self.kv_get("read_initialized").as_deref() != Some("true")
             {
                 return Ok(false);
             }
-            let stamp = |key| {
-                self.kv_get(key)
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
-                    .map(|s| s.with_timezone(&chrono::Utc))
-            };
+            let stamp = |key| self.kv_get(key).and_then(|s| s.parse::<Timestamp>().ok());
             if throttle {
                 if stamp("last_auto_check_at")
-                    .is_some_and(|s| now.signed_duration_since(s) < chrono::Duration::minutes(15))
+                    .is_some_and(|s| now.duration_since(s) < SignedDuration::from_mins(15))
                 {
                     return Ok(false);
                 }
-                self.kv_set("last_auto_check_at", &now.to_rfc3339())?;
+                self.kv_set("last_auto_check_at", &now.to_string())?;
             }
             if stamp("retry_after").is_some_and(|s| s > now) {
                 return Ok(false);
             }
             Ok(stamp("last_successful_read_at")
-                .is_some_and(|s| now.signed_duration_since(s) >= chrono::Duration::hours(24)))
+                .is_some_and(|s| now.duration_since(s) >= SignedDuration::from_hours(24)))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jiff::SignedDuration as Duration;
+
+    #[test]
+    fn earlier_rfc3339_timestamps_keep_their_offset_and_precision() {
+        let store = Store::open(":memory:").unwrap();
+        store.kv_set("read_initialized", "true").unwrap();
+        store
+            .kv_set(
+                "last_successful_read_at",
+                "2026-03-29T01:15:00.123456789+01:00",
+            )
+            .unwrap();
+        let due = "2026-03-30T00:15:00.123456789Z"
+            .parse::<Timestamp>()
+            .unwrap();
+        assert!(!store.auto_due(due - Duration::from_secs(1), false).unwrap());
+        assert!(store.auto_due(due, false).unwrap());
+    }
+
+    #[test]
+    fn scheduled_read_retries_after_failure_and_finishes_once() {
+        let store = Store::open(":memory:").unwrap();
+        store
+            .patch_settings(&serde_json::json!({"zread_time":"00:00"}))
+            .unwrap();
+        let now = Timestamp::now();
+        assert!(!store.scheduled_due(now).unwrap());
+        store.kv_set("last_zread_day", "2000-01-01").unwrap();
+        assert!(store.scheduled_due(now).unwrap());
+        let started = now.to_string();
+        store
+            .queue_read("first", "zread", "desktop", &started)
+            .unwrap();
+        store.finish_read("first", "failed", "offline").unwrap();
+        assert!(!store.scheduled_due(now + Duration::from_mins(29)).unwrap());
+        assert!(store.scheduled_due(now + Duration::from_mins(31)).unwrap());
+        store
+            .queue_read("second", "zread", "desktop", &started)
+            .unwrap();
+        store.finish_read("second", "completed", "done").unwrap();
+        assert!(!store.scheduled_due(now).unwrap());
+        assert!(store.scheduled_due(now + Duration::from_hours(26)).unwrap());
+    }
+
+    #[test]
+    fn cancelling_a_scheduled_read_suppresses_automatic_retries_for_that_day() {
+        let store = Store::open(":memory:").unwrap();
+        let now = Timestamp::now();
+        store
+            .queue_read("cancel", "zread", "desktop", &now.to_string())
+            .unwrap();
+        store
+            .finish_read("cancel", "cancelled", "user cancelled")
+            .unwrap();
+        assert_eq!(
+            store.kv_get("last_zread_day"),
+            Some(crate::calendar::local_time(now).date().to_string())
+        );
+        assert!(store.kv_get("last_successful_read_at").is_none());
     }
 }
