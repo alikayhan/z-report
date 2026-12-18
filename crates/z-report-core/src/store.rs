@@ -3,7 +3,7 @@ mod review;
 
 use crate::models::*;
 use anyhow::{anyhow, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -219,12 +219,19 @@ impl Store {
         Ok(Self { conn, path })
     }
 
+    fn try_kv_get(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM kv WHERE key=?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+
     pub fn kv_get(&self, key: &str) -> Option<String> {
-        self.conn
-            .query_row("SELECT value FROM kv WHERE key=?1", params![key], |r| {
-                r.get(0)
-            })
-            .ok()
+        self.try_kv_get(key).ok().flatten()
+    }
+
+    pub fn kv_timestamp(&self, key: &str) -> Option<jiff::Timestamp> {
+        self.kv_get(key)?.parse().ok()
     }
 
     pub fn kv_set(&self, key: &str, value: &str) -> Result<()> {
@@ -242,14 +249,8 @@ impl Store {
     }
 
     pub fn settings(&self) -> Result<Settings> {
-        use rusqlite::OptionalExtension;
-        let value: Option<String> = self
-            .conn
-            .query_row("SELECT value FROM kv WHERE key='settings'", [], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        Ok(value
+        Ok(self
+            .try_kv_get("settings")?
             .map(|s| serde_json::from_str(&s))
             .transpose()?
             .unwrap_or_default())
@@ -274,7 +275,7 @@ impl Store {
     }
 
     fn write_settings(&self, s: &Settings) -> Result<()> {
-        jiff::civil::Time::strptime("%H:%M", &s.zread_time)?;
+        s.scheduled_time()?;
         anyhow::ensure!(
             s.scan_interval_min > 0 && s.retention_days <= 3650,
             "Invalid settings"

@@ -99,31 +99,37 @@ impl Store {
     pub fn finish_read(&self, id: &str, status: &str, message: &str) -> Result<()> {
         self.transaction(|| {
             let now = Timestamp::now();
-            self.conn.execute(
-                "UPDATE read_cycles SET status=?2,message=?3,finished_at=?4 WHERE id=?1",
-                params![id, status, message, now.to_string()],
-            )?;
+            let finished_at = now.to_string();
+            let read = self
+                .conn
+                .query_row(
+                    "UPDATE read_cycles SET status=?2, message=?3, finished_at=?4 WHERE id=?1
+                     RETURNING origin, started_at",
+                    params![id, status, message, finished_at],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?;
             let unfinished = matches!(status, "failed" | "cancelled" | "interrupted");
             if unfinished {
                 self.conn.execute(
                     "UPDATE eval_runs SET status='error', finished_at=?2, error=?3
                      WHERE cycle_id=?1 AND status='running'",
-                    params![id, now.to_string(), message],
+                    params![id, finished_at, message],
                 )?;
             }
             // Only a finished scheduled read consumes its day. Respect an
             // explicit cancellation, but let failed/interrupted reads retry.
-            if matches!(status, "completed" | "cancelled") {
-                if let Some(read) = self.read_cycle(Some(id))?.filter(|r| r.origin == "zread") {
-                    let started = read.started_at.parse::<Timestamp>()?;
-                    self.kv_set(
-                        "last_zread_day",
-                        &crate::calendar::local_time(started).date().to_string(),
-                    )?;
-                }
+            if let Some((_, started_at)) = read.filter(|(origin, _)| {
+                origin == "zread" && matches!(status, "completed" | "cancelled")
+            }) {
+                let started = started_at.parse::<Timestamp>()?;
+                self.kv_set(
+                    "last_zread_day",
+                    &crate::calendar::local_time(started).date().to_string(),
+                )?;
             }
             if status == "completed" {
-                self.kv_set("last_successful_read_at", &now.to_string())?;
+                self.kv_set("last_successful_read_at", &finished_at)?;
                 self.kv_set("read_initialized", "true")?;
                 self.kv_delete("retry_after")?;
             } else if unfinished {
@@ -166,7 +172,7 @@ impl Store {
                     > SignedDuration::from_secs(15)))
     }
 
-    pub fn scheduled_due(&self, now: Timestamp) -> Result<bool> {
+    pub fn scheduled_due(&self, now: Timestamp, settings: &Settings) -> Result<bool> {
         let local = crate::calendar::local_time(now);
         let day = local.date().to_string();
         let Some(last) = self.kv_get("last_zread_day") else {
@@ -176,14 +182,12 @@ impl Store {
         };
         if last == day
             || self
-                .kv_get("retry_after")
-                .and_then(|s| s.parse::<Timestamp>().ok())
+                .kv_timestamp("retry_after")
                 .is_some_and(|retry| retry > now)
         {
             return Ok(false);
         }
-        let due = jiff::civil::Time::strptime("%H:%M", &self.settings()?.zread_time)?;
-        Ok(local.time() >= due)
+        Ok(local.time() >= settings.scheduled_time()?)
     }
 
     pub fn auto_due(&self, now: Timestamp, throttle: bool) -> Result<bool> {
@@ -193,19 +197,20 @@ impl Store {
             {
                 return Ok(false);
             }
-            let stamp = |key| self.kv_get(key).and_then(|s| s.parse::<Timestamp>().ok());
             if throttle {
-                if stamp("last_auto_check_at")
+                if self
+                    .kv_timestamp("last_auto_check_at")
                     .is_some_and(|s| now.duration_since(s) < SignedDuration::from_mins(15))
                 {
                     return Ok(false);
                 }
                 self.kv_set("last_auto_check_at", &now.to_string())?;
             }
-            if stamp("retry_after").is_some_and(|s| s > now) {
+            if self.kv_timestamp("retry_after").is_some_and(|s| s > now) {
                 return Ok(false);
             }
-            Ok(stamp("last_successful_read_at")
+            Ok(self
+                .kv_timestamp("last_successful_read_at")
                 .is_some_and(|s| now.duration_since(s) >= SignedDuration::from_hours(24)))
         })
     }
@@ -236,26 +241,27 @@ mod tests {
     #[test]
     fn scheduled_read_retries_after_failure_and_finishes_once() {
         let store = Store::open(":memory:").unwrap();
-        store
+        let settings = store
             .patch_settings(&serde_json::json!({"zread_time":"00:00"}))
             .unwrap();
         let now = Timestamp::now();
-        assert!(!store.scheduled_due(now).unwrap());
+        let due = |time| store.scheduled_due(time, &settings).unwrap();
+        assert!(!due(now));
         store.kv_set("last_zread_day", "2000-01-01").unwrap();
-        assert!(store.scheduled_due(now).unwrap());
+        assert!(due(now));
         let started = now.to_string();
         store
             .queue_read("first", "zread", "desktop", &started)
             .unwrap();
         store.finish_read("first", "failed", "offline").unwrap();
-        assert!(!store.scheduled_due(now + Duration::from_mins(29)).unwrap());
-        assert!(store.scheduled_due(now + Duration::from_mins(31)).unwrap());
+        assert!(!due(now + Duration::from_mins(29)));
+        assert!(due(now + Duration::from_mins(31)));
         store
             .queue_read("second", "zread", "desktop", &started)
             .unwrap();
         store.finish_read("second", "completed", "done").unwrap();
-        assert!(!store.scheduled_due(now).unwrap());
-        assert!(store.scheduled_due(now + Duration::from_hours(26)).unwrap());
+        assert!(!due(now));
+        assert!(due(now + Duration::from_hours(26)));
     }
 
     #[test]

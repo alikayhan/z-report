@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use z_report_core::{
+    calendar,
     engine::{self, Engine},
     evaluator, export,
     models::*,
@@ -93,8 +94,8 @@ pub enum Action {
 }
 
 fn dates(from: &str, to: &str) -> Result<()> {
-    jiff::civil::Date::strptime("%Y-%m-%d", from)?;
-    jiff::civil::Date::strptime("%Y-%m-%d", to)?;
+    calendar::parse(from)?;
+    calendar::parse(to)?;
     anyhow::ensure!(from <= to, "Start date must precede end date");
     Ok(())
 }
