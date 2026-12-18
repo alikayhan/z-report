@@ -52,13 +52,30 @@ class EngineTests(unittest.TestCase):
         p=subprocess.run([str(ENGINE),'--data-dir',str(self.data),'rpc'],input=json.dumps({'protocol':1,'action':action,**kw}),capture_output=True,text=True,env=self.env,timeout=10)
         if check:self.assertEqual(p.returncode,0,p.stderr)
         return json.loads(p.stdout)
-    def fixture(self,id='session1',days=0,malformed=False):
-        path=self.home/'.claude/projects/project'/f'{id}.jsonl';path.parent.mkdir(parents=True,exist_ok=True)
-        day=self.today-datetime.timedelta(days=days)
-        records=[{'type':'user','timestamp':f'{day}T12:00:00Z','message':{'role':'user','content':'Implement fixture'}},
-            {'type':'assistant','timestamp':f'{day}T12:01:00Z','message':{'role':'assistant','content':[{'type':'tool_use','id':'t1','name':'Write','input':{'file_path':'/fixture/file.rs'}}]}}]
-        path.write_text('\n'.join(json.dumps(r) for r in records)+ ('\n{bad' if malformed else '\n'))
+    def fixture(self, id="session1", days=0, malformed=False, write_ok=True, *,
+                cwd=None, write_cwd=None, prompt="Implement fixture"):
+        path = self.home / ".claude/projects/project" / f"{id}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        day = self.today - datetime.timedelta(days=days)
+        user = {"type": "user", "timestamp": f"{day}T12:00:00Z",
+                "message": {"role": "user", "content": prompt}}
+        write = {"type": "assistant", "timestamp": f"{day}T12:01:00Z",
+                 "message": {"role": "assistant", "content": [
+                     {"type": "tool_use", "id": "t1", "name": "Write",
+                      "input": {"file_path": "/fixture/file.rs"}}
+                 ]}}
+        result = {"type": "user", "timestamp": f"{day}T12:01:01Z",
+                  "message": {"role": "user", "content": [
+                      {"type": "tool_result", "tool_use_id": "t1", "is_error": not write_ok}
+                  ]}}
+        if cwd is not None:
+            user["cwd"] = cwd
+        if write_cwd is not None:
+            write["cwd"] = write_cwd
+        records = [user, write, result]
+        path.write_text("".join(json.dumps(r) + "\n" for r in records) + ("{bad" if malformed else ""))
         return path
+
     def start(self,**kw):
         result=self.rpc('read_start',owner='test',interactive=True,**kw)['data']
         if result:self.ids.append(result['read']['id']);return result['read']['id']
@@ -158,7 +175,7 @@ class EngineTests(unittest.TestCase):
         path=self.fixture();delegate=path.with_suffix('')/'subagents/broken.jsonl';delegate.parent.mkdir(parents=True);delegate.write_text('{broken')
         self.assertEqual(self.wait(self.start())['status'],'failed');self.assertEqual(self.calls(),[])
     def test_excluded_directory_never_reaches_evaluator(self):
-        path=self.fixture();lines=[json.loads(line) for line in path.read_text().splitlines()];lines[0]['cwd']='/private/excluded/project';path.write_text('\n'.join(map(json.dumps,lines)))
+        self.fixture(cwd="/private/excluded/project")
         self.rpc('update_settings',patch={'excluded_repos':['/private/excluded']})
         self.assertEqual(self.wait(self.start())['status'],'completed');self.assertEqual(self.calls(),[])
     def test_existing_older_journal_is_left_for_the_desktop_app(self):
@@ -170,5 +187,148 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(db.execute('PRAGMA user_version').fetchone(),(0,));db.execute("INSERT INTO kv VALUES('k','v')")
     def test_headless_automatic_request_never_initializes(self):
         self.fixture();self.assertIsNone(self.rpc('read_start',owner='test',automatic=True,interactive=False)['data']);self.assertEqual(self.calls(),[])
+
+    def test_prompt_opt_out_applies_to_unsent_days(self):
+        self.fixture("first", days=1)
+        self.fixture("second")
+        self.control(delay=1)
+        read = self.start()
+        self.wait_calls()
+        self.rpc("update_settings", patch={"retain_prompts": False})
+        self.assertEqual(self.wait(read)["status"], "completed")
+        self.assertEqual(len(self.calls()), 2)
+        for call in self.calls():
+            for session in call["evidence"]["sessions"]:
+                if session["id"] == "second":
+                    self.assertEqual(session["user_prompts"], [])
+                    self.assertIsNone(session["session_title"])
+
+    def test_opt_out_is_applied_before_provider_fallback(self):
+        path = self.fixture()
+        with path.open("a") as stream:
+            stream.write(json.dumps({
+                "type": "assistant", "timestamp": f"{self.today}T12:02:00Z",
+                "message": {"content": [{"type": "text", "text": "Private summary"}]},
+            }) + "\n")
+        self.control(fail=True, delay=1)
+        read = self.start()
+        first = self.wait_calls()[0]["evidence"]["sessions"][0]
+        self.assertEqual(first["final_response_excerpt"], "Private summary")
+        self.rpc("update_settings", patch={"retain_prompts": False})
+        self.control()
+        self.assertEqual(self.wait(read)["status"], "completed")
+        fallback = next(c for c in self.calls() if "-o" in c["argv"])
+        session = fallback["evidence"]["sessions"][0]
+        self.assertEqual(session["user_prompts"], [])
+        self.assertIsNone(session["session_title"])
+        self.assertIsNone(session["final_response_excerpt"])
+
+    def test_exclusion_change_stops_unsent_days_until_rescan(self):
+        self.fixture("first", days=1)
+        self.fixture("second", cwd="/excluded")
+        self.control(delay=1)
+        read = self.start()
+        self.wait_calls()
+        self.rpc("update_settings", patch={"excluded_repos": ["/excluded"]})
+        self.assertEqual(self.wait(read)["status"], "failed")
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.wait(self.start())["status"], "completed")
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.sql("SELECT id FROM sessions"), [("first",)])
+
+    def test_scan_skips_unchanged_files_and_notices_new_delegates(self):
+        path = self.fixture()
+        self.assertEqual(self.wait(self.start())["status"], "completed")
+        snapshot = "SELECT content_hash, evaluated_hash, updated_at FROM sessions"
+        before = self.sql(snapshot)
+        self.assertEqual(self.wait(self.start())["status"], "completed")
+        self.assertEqual(self.sql(snapshot), before)
+        older = time.time() - 86400
+        os.utime(path, (older, older))
+        self.assertEqual(self.wait(self.start())["status"], "completed")
+        content, evaluated, _ = self.sql(snapshot)[0]
+        self.assertNotEqual(content, before[0][0])
+        self.assertEqual(content, evaluated)
+        self.assertEqual(len(self.calls()), 1)
+
+        delegate = path.with_suffix("") / "subagents/new.jsonl"
+        delegate.parent.mkdir(parents=True)
+        delegate.write_text(path.read_text().replace("file.rs", "delegated.rs"))
+        self.assertEqual(self.wait(self.start())["status"], "completed")
+        self.assertEqual(len(self.calls()), 2)
+        self.assertIn("/fixture/delegated.rs", self.sql("SELECT facts FROM sessions")[0][0])
+
+    def test_moving_out_of_excluded_project_does_not_expose_earlier_prompt(self):
+        self.fixture(cwd="/excluded/project", write_cwd="/allowed", prompt="Excluded prompt")
+        self.rpc("update_settings", patch={"excluded_repos": ["/excluded"]})
+        self.assertEqual(self.wait(self.start())["status"], "completed")
+        self.assertEqual(len(self.calls()), 1)
+        for call in self.calls():
+            self.assertNotIn("Excluded prompt", json.dumps(call["evidence"]))
+
+    def test_delegated_changes_respect_repository_exclusions(self):
+        path = self.fixture()
+        delegate = path.with_suffix("") / "subagents/example.jsonl"
+        delegate.parent.mkdir(parents=True)
+        delegate.write_text(json.dumps({
+            "type": "assistant", "isSidechain": True, "cwd": "/excluded",
+            "timestamp": f"{self.today}T12:03:00Z",
+            "message": {"role": "assistant", "content": [{
+                "type": "tool_use", "id": "t2", "name": "Write",
+                "input": {"file_path": "/excluded/sensitive.rs"},
+            }]},
+        }) + "\n" + json.dumps({
+            "type": "user", "isSidechain": True, "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "t2", "is_error": False}
+            ]},
+        }) + "\n")
+        self.rpc("update_settings", patch={"excluded_repos": ["/excluded"]})
+        self.assertEqual(self.wait(self.start())["status"], "completed")
+        for call in self.calls():
+            self.assertNotIn("/excluded/sensitive.rs", json.dumps(call["evidence"]))
+
+    def test_refresh_preserves_other_sessions_in_grouped_candidate(self):
+        path = self.fixture("A")
+        self.fixture("B")
+        self.assertEqual(self.wait(self.start())["status"], "completed")
+        cards = self.rpc("candidates", status="pending")["data"]
+        self.assertEqual(set(cards[0]["session_ids"]), {"A", "B"})
+        with path.open("a") as stream:
+            stream.write(json.dumps({
+                "type": "assistant", "timestamp": f"{self.today}T12:02:00Z",
+                "message": {"role": "assistant", "content": [{
+                    "type": "tool_use", "id": "t2", "name": "Write",
+                    "input": {"file_path": "/fixture/second.rs"},
+                }]},
+            }) + "\n")
+        self.assertEqual(self.wait(self.start())["status"], "completed")
+        cards = self.rpc("candidates", status="pending")["data"]
+        represented = {s for card in cards for s in card["session_ids"]}
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(represented, {"A", "B"})
+        self.assertEqual(self.wait(self.start())["status"], "completed")
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_failed_write_cannot_verify_a_file_change(self):
+        self.fixture(write_ok=False)
+        self.assertEqual(self.wait(self.start())["status"], "completed")
+        self.assertEqual(self.calls()[0]["evidence"]["sessions"][0]["files_changed"], [])
+        for card in self.rpc("candidates", status="pending")["data"]:
+            for outcome in card["outcomes"]:
+                self.assertLess(outcome["evidence_level"], 2)
+
+    def test_command_without_result_is_not_successful(self):
+        path = self.fixture()
+        with path.open("a") as stream:
+            stream.write(json.dumps({
+                "type": "assistant", "timestamp": f"{self.today}T12:03:00Z",
+                "message": {"role": "assistant", "content": [{
+                    "type": "tool_use", "id": "t2", "name": "Bash",
+                    "input": {"command": "cargo test"},
+                }]},
+            }) + "\n")
+        self.assertEqual(self.wait(self.start())["status"], "completed")
+        command = self.calls()[0]["evidence"]["sessions"][0]["commands"][0]
+        self.assertFalse(command["succeeded"])
 
 if __name__=='__main__':unittest.main()

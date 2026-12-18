@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs::{File, OpenOptions},
     io::Read,
     os::fd::AsRawFd,
@@ -61,7 +61,9 @@ pub struct ReadCycle {
 }
 
 pub fn today() -> String {
-    chrono::Local::now().format("%Y-%m-%d").to_string()
+    crate::calendar::local_time(jiff::Timestamp::now())
+        .date()
+        .to_string()
 }
 pub fn new_id() -> String {
     let mut bytes = [0u8; 16];
@@ -86,56 +88,91 @@ pub fn lock(store: &Store, name: &str) -> Result<File> {
 }
 
 pub fn scan(engine: &Engine) -> Result<ScanOutcome> {
-    let (_scan_lock, settings, known) = {
+    Ok(scan_sources(engine, |_, _| {})?.0)
+}
+
+// Only snapshots verified against this scan and these exclusions may be sent.
+// A missing, stale or malformed transcript must never revive cached private facts.
+fn scan_sources(
+    engine: &Engine,
+    mut verified: impl FnMut(String, String),
+) -> Result<(ScanOutcome, Settings)> {
+    use sha2::{Digest, Sha256};
+    let (_scan_lock, settings, mut known) = {
         let s = engine.store.lock().unwrap();
-        (lock(&s, "scan")?, s.settings(), s.session_content_hashes()?)
+        (
+            lock(&s, "scan")?,
+            s.settings()?,
+            s.session_content_hashes()?,
+        )
     };
     let (files, mut diagnostics) = ingest::discover_checked();
-    let stale_before = chrono::Utc::now().timestamp() - 90 * 86_400;
+    let stale_before = jiff::Timestamp::now().as_second() - 90 * 86_400;
     let mut updated = 0;
+    let filter = ingest::TranscriptFilter::new(&settings);
+    let policy = Sha256::digest(serde_json::to_vec(&(
+        &settings.excluded_repos,
+        settings.retain_prompts,
+    ))?);
+    let policy_prefix = format!("v2:{policy:x}:");
     for file in &files {
         if (file.mtime as i64) < stale_before {
             continue;
         }
-        if known.get(&file.session_id) == Some(&file.content_hash) {
+        let prefix = format!("{policy_prefix}{}:", file.fingerprint);
+        let cached = known.remove_entry(&file.session_id);
+        let was_known = cached.is_some();
+        if let Some((id, hash)) = cached.filter(|(_, hash)| hash.starts_with(&prefix)) {
+            verified(id, hash);
             continue;
         }
-        match ingest::parse_transcript(file, settings.retain_prompts) {
-            Ok(mut facts) => {
-                gitfacts::correlate(&mut facts);
-                if settings.excludes(&facts) {
-                    continue;
-                }
-                let Some(day) = ingest::session_day(&facts) else {
-                    if facts.has_substance() {
-                        diagnostics.push(format!(
-                            "{}: evidence has no valid timestamp",
-                            file.path.display()
-                        ));
-                    }
-                    continue;
-                };
-                if engine.store.lock().unwrap().upsert_session_if_changed(
-                    &facts,
-                    &day,
-                    &file.content_hash,
-                )? {
-                    updated += 1;
-                }
+        let (mut facts, digest) = match filter.parse(file) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                diagnostics.push(format!("{}: {error}", file.path.display()));
+                continue;
             }
-            Err(e) => diagnostics.push(format!("{}: {e}", file.path.display())),
+        };
+        gitfacts::correlate(&mut facts);
+        if filter.excludes(&facts) || (facts.last_ts.is_none() && !facts.has_substance()) {
+            if was_known {
+                engine
+                    .store
+                    .lock()
+                    .unwrap()
+                    .forget_session(&file.session_id)?;
+            }
+            continue;
         }
+        let Some(day) = ingest::session_day(&facts) else {
+            if facts.has_substance() {
+                diagnostics.push(format!(
+                    "{}: evidence has no valid timestamp",
+                    file.path.display()
+                ));
+            }
+            continue;
+        };
+        let hash = format!("{prefix}{digest}");
+        let changed = engine
+            .store
+            .lock()
+            .unwrap()
+            .upsert_session_if_changed(facts, &day, &hash)?;
+        updated += u32::from(changed);
+        verified(file.session_id.clone(), hash);
     }
     let complete = diagnostics.is_empty();
     let store = engine.store.lock().unwrap();
     if complete {
+        let day = today();
         if settings.retention_days > 0 {
             store.prune_candidates_older_than(&calendar::offset(
-                &today(),
+                &day,
                 -(settings.retention_days as i64),
             ))?;
         }
-        store.prune_sessions_older_than(&calendar::offset(&today(), -97))?;
+        store.prune_sessions_older_than(&calendar::offset(&day, -97))?;
         // Discovery failures never remove evidence that temporarily became unreadable.
         store.delete_sessions_missing_from(
             &files
@@ -143,13 +180,16 @@ pub fn scan(engine: &Engine) -> Result<ScanOutcome> {
                 .map(|f| f.session_id.clone())
                 .collect::<Vec<_>>(),
         )?;
-        store.kv_set("last_scan_at", &chrono::Utc::now().to_rfc3339())?;
+        store.kv_set("last_scan_at", &jiff::Timestamp::now().to_string())?;
     }
-    Ok(ScanOutcome {
-        updated,
-        complete,
-        diagnostics,
-    })
+    Ok((
+        ScanOutcome {
+            updated,
+            complete,
+            diagnostics,
+        },
+        settings,
+    ))
 }
 
 struct Monitor {
@@ -192,7 +232,7 @@ pub fn run_read(
     };
     busy.attach_lock(shared_lock);
     let cycle = store.read_cycle(Some(id))?.context("Read not found")?;
-    if cycle.origin == "auto" && !store.auto_due(chrono::Utc::now(), false)? {
+    if cycle.origin == "auto" && !store.auto_due(jiff::Timestamp::now(), false)? {
         store.finish_read(id, "skipped", "Recent work is already up to date")?;
         return Ok(store.read_cycle(Some(id))?.unwrap());
     }
@@ -241,6 +281,47 @@ pub fn run_read(
     Ok(cycle)
 }
 
+#[derive(Default)]
+pub struct PendingDay {
+    pub sessions: Vec<SessionFacts>,
+    // Even an empty session must be marked evaluated for this snapshot.
+    versions: Vec<(String, String)>,
+}
+
+pub struct PendingRead {
+    pub outcome: ScanOutcome,
+    pub settings: Settings,
+    pub days: BTreeMap<String, PendingDay>,
+}
+
+pub fn scan_pending(engine: &Engine, start: &str, end: &str) -> Result<PendingRead> {
+    let mut eligible = HashMap::new();
+    let (outcome, settings) = scan_sources(engine, |id, hash| {
+        eligible.insert(id, hash);
+    })?;
+    let filter = ingest::TranscriptFilter::new(&settings);
+    let store = engine.store.lock().unwrap();
+    let mut days: BTreeMap<String, PendingDay> = BTreeMap::new();
+    for (day, facts, hash) in store.pending_snapshots(start, end)? {
+        let Some((id, verified)) = eligible.remove_entry(&facts.session_id) else {
+            continue;
+        };
+        if verified != hash || filter.excludes(&facts) {
+            continue;
+        }
+        let pending = days.entry(day).or_default();
+        pending.versions.push((id, hash));
+        if facts.has_substance() {
+            pending.sessions.push(facts);
+        }
+    }
+    Ok(PendingRead {
+        outcome,
+        settings,
+        days,
+    })
+}
+
 fn evaluate(
     engine: &Engine,
     id: &str,
@@ -249,37 +330,24 @@ fn evaluate(
     notify: &dyn Fn(&ReadCycle),
 ) -> Result<()> {
     anyhow::ensure!(!busy.cancelled(), "Read cancelled");
-    let outcome = scan(engine)?;
-    let store = engine.store.lock().unwrap();
     let end = today();
     let start = calendar::offset(&end, -(EVAL_WINDOW_DAYS - 1));
-    let settings = store.settings();
-    let mut days: BTreeMap<String, Vec<(SessionFacts, String)>> = BTreeMap::new();
-    for (day, facts, hash) in store.pending_snapshots(&start, &end)? {
-        if settings.excludes(&facts) {
-            continue;
-        }
-        days.entry(day).or_default().push((facts, hash));
-    }
+    let PendingRead {
+        outcome,
+        settings,
+        days,
+    } = scan_pending(engine, &start, &end)?;
+    let store = engine.store.lock().unwrap();
     store.read_progress(id, days.len(), &outcome)?;
     notify(&store.read_cycle(Some(id))?.unwrap());
     drop(store);
-    for (day, selected) in days {
+    for (day, PendingDay { versions, sessions }) in days {
         anyhow::ensure!(!busy.cancelled(), "Read cancelled");
-        let versions: Vec<_> = selected
-            .iter()
-            .map(|(s, h)| (s.session_id.clone(), h.clone()))
-            .collect();
-        let sessions: Vec<_> = selected
-            .into_iter()
-            .map(|(s, _)| s)
-            .filter(SessionFacts::has_substance)
-            .collect();
         let mut run = EvalRun {
             id: new_id(),
             day: day.clone(),
             kind: origin.into(),
-            started_at: chrono::Utc::now().to_rfc3339(),
+            started_at: jiff::Timestamp::now().to_string(),
             finished_at: None,
             status: "running".into(),
             model: None,
@@ -294,7 +362,9 @@ fn evaluate(
             Vec::new()
         } else {
             engine.store.lock().unwrap().insert_cycle_run(id, &run)?;
-            match evaluator::evaluate_day(&settings, busy, &day, &sessions) {
+            match evaluator::evaluate_day(&settings, busy, &day, &sessions, || {
+                engine.store.lock().unwrap().settings()
+            }) {
                 Ok(result) => {
                     let candidates = pipeline::build_candidates(
                         &day,
@@ -309,13 +379,13 @@ fn evaluate(
                     run.num_turns = result.num_turns;
                     run.duration_ms = result.duration_ms;
                     run.candidate_count = candidates.len() as i64;
-                    run.finished_at = Some(chrono::Utc::now().to_rfc3339());
+                    run.finished_at = Some(jiff::Timestamp::now().to_string());
                     candidates
                 }
                 Err(e) => {
                     run.status = "error".into();
                     run.error = Some(e.to_string());
-                    run.finished_at = Some(chrono::Utc::now().to_rfc3339());
+                    run.finished_at = Some(jiff::Timestamp::now().to_string());
                     engine.store.lock().unwrap().insert_cycle_run(id, &run)?;
                     return Err(e);
                 }
@@ -356,7 +426,10 @@ pub fn rewrite_merged(
             return;
         };
         busy.attach_lock(lock);
-        store.settings()
+        let Ok(settings) = store.settings() else {
+            return;
+        };
+        settings
     };
     if let Ok((title, contribution)) = evaluator::rewrite_merged(&settings, &busy, parts) {
         let store = engine.store.lock().unwrap();

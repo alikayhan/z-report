@@ -117,6 +117,11 @@ export interface Settings {
   auto_catchup: boolean;
 }
 
+export interface UpdateProgress {
+  downloaded: number;
+  total: number | null;
+}
+
 export interface UpdateInfo {
   version: string;
 }

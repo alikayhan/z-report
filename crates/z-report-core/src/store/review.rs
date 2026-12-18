@@ -68,7 +68,7 @@ impl Store {
             );
             let entry = JournalEntry::from_candidate(
                 &c,
-                chrono::Utc::now().to_rfc3339(),
+                jiff::Timestamp::now().to_string(),
                 edited || c.revision > 0,
             );
             self.insert_journal(&entry)?;
@@ -155,18 +155,27 @@ impl Store {
         run: Option<&EvalRun>,
     ) -> Result<()> {
         self.transaction(|| {
-            self.delete_pending_for_sessions(day, &versions.iter().map(|(id,_)| id.clone()).collect::<Vec<_>>())?;
-            for c in candidates { self.insert_candidate(c)?; }
+            let ids: Vec<_> = versions.iter().map(|(id, _)| id.as_str()).collect();
+            self.delete_pending_for_sessions(day, &ids)?;
+            for candidate in candidates {
+                self.insert_candidate(candidate)?;
+            }
             self.mark_snapshots(versions)?;
-            let mut evidence = self.conn.prepare("INSERT OR REPLACE INTO read_evidence(cycle_id, session_id, content_hash) VALUES(?1,?2,?3)")?;
+            let mut evidence = self.conn.prepare(
+                "INSERT OR REPLACE INTO read_evidence(cycle_id, session_id, content_hash)
+                 VALUES(?1, ?2, ?3)",
+            )?;
             for (id, hash) in versions {
-                evidence.execute(params![cycle,id,hash])?;
+                evidence.execute(params![cycle, id, hash])?;
             }
             if let Some(run) = run {
                 self.write_cycle_run(cycle, run)?;
             }
-            self.conn.execute("UPDATE read_cycles SET completed_days=completed_days+1, candidate_count=candidate_count+?2, message=?3 WHERE id=?1",
-                params![cycle, candidates.len() as i64, format!("Evaluated {day}")])?;
+            self.conn.execute(
+                "UPDATE read_cycles SET completed_days=completed_days+1,
+                   candidate_count=candidate_count+?2, message=?3 WHERE id=?1",
+                params![cycle, candidates.len() as i64, format!("Evaluated {day}")],
+            )?;
             Ok(())
         })
     }
@@ -186,7 +195,24 @@ impl Store {
         from: &str,
         to: &str,
     ) -> Result<Vec<(String, SessionFacts, String)>> {
-        let mut stmt = self.conn.prepare("SELECT day,facts,content_hash FROM sessions WHERE day>=?1 AND day<=?2 AND content_hash<>evaluated_hash ORDER BY day,id")?;
+        // Re-evaluate the whole connected group, even when only one member
+        // changed. User-edited, restored and manually merged cards are protected.
+        let mut stmt = self.conn.prepare(
+            "WITH RECURSIVE members(day,card,session) AS (
+                 SELECT c.day,c.id,j.value
+                 FROM candidates c, json_each(c.session_ids) j
+                 WHERE c.status='pending' AND c.protected=0 AND c.day BETWEEN ?1 AND ?2
+             ), selected(day,id) AS (
+                 SELECT day,id FROM sessions
+                 WHERE day BETWEEN ?1 AND ?2 AND content_hash<>evaluated_hash
+                 UNION
+                 SELECT s.day,other.session FROM selected s
+                 JOIN members m ON m.session=s.id AND m.day=s.day
+                 JOIN members other ON other.card=m.card
+             )
+             SELECT day,facts,content_hash FROM sessions JOIN selected USING(day,id)
+             ORDER BY day,id",
+        )?;
         let rows = stmt.query_map(params![from, to], |r| {
             Ok((
                 r.get::<_, String>(0)?,

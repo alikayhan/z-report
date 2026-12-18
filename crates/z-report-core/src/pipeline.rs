@@ -61,7 +61,7 @@ pub fn merge_into_one(parts: &[Candidate]) -> Candidate {
         model: lead.model.clone(),
         status: "pending".into(),
         related: None,
-        created_at: chrono::Local::now().to_rfc3339(),
+        created_at: jiff::Timestamp::now().to_string(),
     }
 }
 
@@ -205,12 +205,7 @@ pub fn build_candidates(
         let pr_links = unique_pr_links(cited.iter().flat_map(|s| &s.pr_links));
         out.push(Candidate {
             revision: 0,
-            id: format!(
-                "c-{}-{}-{}",
-                day,
-                chrono::Local::now().format("%H%M%S%3f"),
-                i
-            ),
+            id: format!("c-{}-{}-{}", day, crate::engine::new_id(), i),
             day: day.to_string(),
             day_end: None,
             title: a.title,
@@ -226,7 +221,7 @@ pub fn build_candidates(
             model: model.clone(),
             status: "pending".into(),
             related: None,
-            created_at: chrono::Local::now().to_rfc3339(),
+            created_at: jiff::Timestamp::now().to_string(),
         });
     }
     out

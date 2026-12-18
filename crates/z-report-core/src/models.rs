@@ -74,6 +74,12 @@ pub struct SessionFacts {
 }
 
 impl SessionFacts {
+    pub fn clear_excerpts(&mut self) {
+        self.prompts.clear();
+        self.final_response = None;
+        self.title = None;
+    }
+
     pub fn has_substance(&self) -> bool {
         !self.prompts.is_empty()
             || !self.files_changed.is_empty()
@@ -322,15 +328,8 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub fn excludes(&self, facts: &SessionFacts) -> bool {
-        [facts.repo_root.as_deref(), facts.cwd.as_deref()]
-            .into_iter()
-            .flatten()
-            .any(|path| {
-                self.excluded_repos
-                    .iter()
-                    .any(|excluded| std::path::Path::new(path).starts_with(excluded))
-            })
+    pub fn scheduled_time(&self) -> Result<jiff::civil::Time, jiff::Error> {
+        jiff::civil::Time::strptime("%H:%M", &self.zread_time)
     }
 }
 

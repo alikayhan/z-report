@@ -23,7 +23,7 @@ pub fn evaluate_pending(app: &AppHandle, kind: &str) -> Result<usize> {
         &id,
         kind,
         "desktop",
-        &chrono::Utc::now().to_rfc3339(),
+        &jiff::Timestamp::now().to_string(),
     )?;
     let _ = app.emit("zr:evaluating", true);
     let result = z_report_core::engine::run_read(&state, &id, false, &|read| {
