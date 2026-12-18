@@ -1,12 +1,9 @@
 use z_report_core::{engine, pipeline};
 use z_report_lib::evaluator;
-use z_report_lib::models::SessionFacts;
 use z_report_lib::store::Store;
 
 fn main() -> anyhow::Result<()> {
-    let day = std::env::args()
-        .nth(1)
-        .unwrap_or_else(z_report_core::engine::today);
+    let day = std::env::args().nth(1).unwrap_or_else(engine::today);
     let engine = engine::Engine::new(Store::open_default()?);
     let mut guard = engine.lifecycle.begin_evaluation().unwrap();
     guard.attach_lock(engine::lock(&engine.store.lock().unwrap(), "read")?);
@@ -16,14 +13,7 @@ fn main() -> anyhow::Result<()> {
         "{}",
         pending.outcome.diagnostics.join("; ")
     );
-    let sessions: Vec<SessionFacts> = pending
-        .days
-        .remove(&day)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(facts, _)| facts)
-        .filter(SessionFacts::has_substance)
-        .collect();
+    let sessions = pending.days.remove(&day).unwrap_or_default().sessions;
     eprintln!(
         "evaluating {} substantial session(s) for {day}",
         sessions.len()

@@ -354,41 +354,25 @@ impl Store {
 
     pub fn upsert_session_if_changed(
         &self,
-        facts: &SessionFacts,
+        mut facts: SessionFacts,
         day: &str,
         content_hash: &str,
     ) -> Result<bool> {
         // A settings change and a scan can come from different processes.
         // Keep the retention check and write under the same SQLite write lock.
         self.transaction(|| {
-            use rusqlite::OptionalExtension;
-            let mut facts = facts.clone();
             if !self.settings()?.retain_prompts {
-                facts.prompts.clear();
-                facts.final_response = None;
-                facts.title = None;
+                facts.clear_excerpts();
             }
             let json = serde_json::to_string(&facts)?;
-            let prior: Option<String> = self
-                .conn
-                .query_row(
-                    "SELECT facts FROM sessions WHERE id=?1",
-                    params![facts.session_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if prior.as_deref() == Some(json.as_str()) {
-                // CASE compares pre-update hashes so metadata-only changes preserve queue state.
-                self.conn.execute(
-                    "UPDATE sessions SET content_hash=?2, updated_at=?3,
-                       evaluated_hash=CASE WHEN evaluated_hash=content_hash THEN ?2 ELSE evaluated_hash END
-                     WHERE id=?1",
-                    params![
-                        facts.session_id,
-                        content_hash,
-                        jiff::Timestamp::now().to_string()
-                    ],
-                )?;
+            // Compare in SQLite. Metadata-only changes preserve the prior queue state.
+            let unchanged = self.conn.execute(
+                "UPDATE sessions SET content_hash=?2, updated_at=?3,
+                   evaluated_hash=CASE WHEN evaluated_hash=content_hash THEN ?2 ELSE evaluated_hash END
+                 WHERE id=?1 AND facts=?4",
+                params![facts.session_id, content_hash, jiff::Timestamp::now().to_string(), json],
+            )?;
+            if unchanged != 0 {
                 return Ok(false);
             }
             self.upsert_session_json(&facts, day, content_hash, &json)?;
@@ -1015,7 +999,7 @@ mod tests {
         let facts = session("s1");
 
         assert!(store
-            .upsert_session_if_changed(&facts, "2026-07-20", "100:1")
+            .upsert_session_if_changed(facts.clone(), "2026-07-20", "100:1")
             .unwrap());
         store
             .mark_snapshots(&[("s1".to_string(), "100:1".to_string())])
@@ -1023,14 +1007,14 @@ mod tests {
         assert_eq!(window(), 0);
 
         assert!(!store
-            .upsert_session_if_changed(&facts, "2026-07-20", "100:2")
+            .upsert_session_if_changed(facts, "2026-07-20", "100:2")
             .unwrap());
         assert_eq!(window(), 0, "an mtime bump alone must not re-queue");
 
-        let mut resumed = facts.clone();
+        let mut resumed = session("s1");
         resumed.prompts.push("and one more thing".into());
         assert!(store
-            .upsert_session_if_changed(&resumed, "2026-07-20", "200:3")
+            .upsert_session_if_changed(resumed, "2026-07-20", "200:3")
             .unwrap());
         assert_eq!(window(), 1, "genuinely new work must re-queue");
     }
@@ -1040,11 +1024,11 @@ mod tests {
         let store = Store::open(":memory:").unwrap();
         let facts = session("s1");
         store
-            .upsert_session_if_changed(&facts, "2026-07-20", "100:1")
+            .upsert_session_if_changed(facts.clone(), "2026-07-20", "100:1")
             .unwrap();
 
         assert!(!store
-            .upsert_session_if_changed(&facts, "2026-07-20", "100:2")
+            .upsert_session_if_changed(facts, "2026-07-20", "100:2")
             .unwrap());
 
         let pending = store.pending_snapshots("2026-07-01", "2026-07-31").unwrap();

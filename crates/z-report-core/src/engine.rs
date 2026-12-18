@@ -88,14 +88,17 @@ pub fn lock(store: &Store, name: &str) -> Result<File> {
 }
 
 pub fn scan(engine: &Engine) -> Result<ScanOutcome> {
-    Ok(scan_sources(engine)?.0)
+    Ok(scan_sources(engine, |_, _| {})?.0)
 }
 
 // Only snapshots verified against this scan and these exclusions may be sent.
 // A missing, stale or malformed transcript must never revive cached private facts.
-fn scan_sources(engine: &Engine) -> Result<(ScanOutcome, HashMap<String, String>, Settings)> {
+fn scan_sources(
+    engine: &Engine,
+    mut verified: impl FnMut(String, String),
+) -> Result<(ScanOutcome, Settings)> {
     use sha2::{Digest, Sha256};
-    let (_scan_lock, settings, known) = {
+    let (_scan_lock, settings, mut known) = {
         let s = engine.store.lock().unwrap();
         (
             lock(&s, "scan")?,
@@ -105,71 +108,71 @@ fn scan_sources(engine: &Engine) -> Result<(ScanOutcome, HashMap<String, String>
     };
     let (files, mut diagnostics) = ingest::discover_checked();
     let stale_before = jiff::Timestamp::now().as_second() - 90 * 86_400;
-    let mut eligible = HashMap::new();
     let mut updated = 0;
+    let filter = ingest::TranscriptFilter::new(&settings);
     let policy = Sha256::digest(serde_json::to_vec(&(
         &settings.excluded_repos,
         settings.retain_prompts,
     ))?);
+    let policy_prefix = format!("v2:{policy:x}:");
     for file in &files {
         if (file.mtime as i64) < stale_before {
             continue;
         }
-        let prefix = format!("v2:{policy:x}:{}:", file.fingerprint);
-        if let Some(hash) = known
-            .get(&file.session_id)
-            .filter(|hash| hash.starts_with(&prefix))
-        {
-            eligible.insert(file.session_id.clone(), hash.clone());
+        let prefix = format!("{policy_prefix}{}:", file.fingerprint);
+        let cached = known.remove_entry(&file.session_id);
+        let was_known = cached.is_some();
+        if let Some((id, hash)) = cached.filter(|(_, hash)| hash.starts_with(&prefix)) {
+            verified(id, hash);
             continue;
         }
-        match ingest::parse_transcript(file, &settings) {
-            Ok((mut facts, digest)) => {
-                let hash = format!("{prefix}{digest}");
-                gitfacts::correlate(&mut facts);
-                if settings.excludes(&facts) || (facts.last_ts.is_none() && !facts.has_substance())
-                {
-                    if known.contains_key(&file.session_id) {
-                        engine
-                            .store
-                            .lock()
-                            .unwrap()
-                            .forget_session(&file.session_id)?;
-                    }
-                    continue;
-                }
-                let Some(day) = ingest::session_day(&facts) else {
-                    if facts.has_substance() {
-                        diagnostics.push(format!(
-                            "{}: evidence has no valid timestamp",
-                            file.path.display()
-                        ));
-                    }
-                    continue;
-                };
-                if engine
+        let (mut facts, digest) = match filter.parse(file) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                diagnostics.push(format!("{}: {error}", file.path.display()));
+                continue;
+            }
+        };
+        gitfacts::correlate(&mut facts);
+        if filter.excludes(&facts) || (facts.last_ts.is_none() && !facts.has_substance()) {
+            if was_known {
+                engine
                     .store
                     .lock()
                     .unwrap()
-                    .upsert_session_if_changed(&facts, &day, &hash)?
-                {
-                    updated += 1;
-                }
-                eligible.insert(file.session_id.clone(), hash);
+                    .forget_session(&file.session_id)?;
             }
-            Err(e) => diagnostics.push(format!("{}: {e}", file.path.display())),
+            continue;
         }
+        let Some(day) = ingest::session_day(&facts) else {
+            if facts.has_substance() {
+                diagnostics.push(format!(
+                    "{}: evidence has no valid timestamp",
+                    file.path.display()
+                ));
+            }
+            continue;
+        };
+        let hash = format!("{prefix}{digest}");
+        let changed = engine
+            .store
+            .lock()
+            .unwrap()
+            .upsert_session_if_changed(facts, &day, &hash)?;
+        updated += u32::from(changed);
+        verified(file.session_id.clone(), hash);
     }
     let complete = diagnostics.is_empty();
     let store = engine.store.lock().unwrap();
     if complete {
+        let day = today();
         if settings.retention_days > 0 {
             store.prune_candidates_older_than(&calendar::offset(
-                &today(),
+                &day,
                 -(settings.retention_days as i64),
             ))?;
         }
-        store.prune_sessions_older_than(&calendar::offset(&today(), -97))?;
+        store.prune_sessions_older_than(&calendar::offset(&day, -97))?;
         // Discovery failures never remove evidence that temporarily became unreadable.
         store.delete_sessions_missing_from(
             &files
@@ -185,7 +188,6 @@ fn scan_sources(engine: &Engine) -> Result<(ScanOutcome, HashMap<String, String>
             complete,
             diagnostics,
         },
-        eligible,
         settings,
     ))
 }
@@ -279,21 +281,39 @@ pub fn run_read(
     Ok(cycle)
 }
 
+#[derive(Default)]
+pub struct PendingDay {
+    pub sessions: Vec<SessionFacts>,
+    // Even an empty session must be marked evaluated for this snapshot.
+    versions: Vec<(String, String)>,
+}
+
 pub struct PendingRead {
     pub outcome: ScanOutcome,
     pub settings: Settings,
-    pub days: BTreeMap<String, Vec<(SessionFacts, String)>>,
+    pub days: BTreeMap<String, PendingDay>,
 }
 
 pub fn scan_pending(engine: &Engine, start: &str, end: &str) -> Result<PendingRead> {
-    let (outcome, eligible, settings) = scan_sources(engine)?;
+    let mut eligible = HashMap::new();
+    let (outcome, settings) = scan_sources(engine, |id, hash| {
+        eligible.insert(id, hash);
+    })?;
+    let filter = ingest::TranscriptFilter::new(&settings);
     let store = engine.store.lock().unwrap();
-    let mut days: BTreeMap<String, Vec<(SessionFacts, String)>> = BTreeMap::new();
+    let mut days: BTreeMap<String, PendingDay> = BTreeMap::new();
     for (day, facts, hash) in store.pending_snapshots(start, end)? {
-        if eligible.get(&facts.session_id) != Some(&hash) || settings.excludes(&facts) {
+        let Some((id, verified)) = eligible.remove_entry(&facts.session_id) else {
+            continue;
+        };
+        if verified != hash || filter.excludes(&facts) {
             continue;
         }
-        days.entry(day).or_default().push((facts, hash));
+        let pending = days.entry(day).or_default();
+        pending.versions.push((id, hash));
+        if facts.has_substance() {
+            pending.sessions.push(facts);
+        }
     }
     Ok(PendingRead {
         outcome,
@@ -321,17 +341,8 @@ fn evaluate(
     store.read_progress(id, days.len(), &outcome)?;
     notify(&store.read_cycle(Some(id))?.unwrap());
     drop(store);
-    for (day, selected) in days {
+    for (day, PendingDay { versions, sessions }) in days {
         anyhow::ensure!(!busy.cancelled(), "Read cancelled");
-        let versions: Vec<_> = selected
-            .iter()
-            .map(|(s, h)| (s.session_id.clone(), h.clone()))
-            .collect();
-        let sessions: Vec<_> = selected
-            .into_iter()
-            .map(|(s, _)| s)
-            .filter(SessionFacts::has_substance)
-            .collect();
         let mut run = EvalRun {
             id: new_id(),
             day: day.clone(),

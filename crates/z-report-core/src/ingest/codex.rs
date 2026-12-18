@@ -1,7 +1,7 @@
 use super::{
     clean_title, command_fact, each_record, external_action, home, is_transcript, named_branch,
     push_prompt, record_file_change, set_final_response, update_timestamps, DiscoveredFile,
-    Discovery,
+    Discovery, Scope,
 };
 use crate::models::*;
 use anyhow::Result;
@@ -158,12 +158,12 @@ fn discover_in(
 pub(super) fn parse(
     file: &DiscoveredFile,
     mut facts: SessionFacts,
-    settings: &Settings,
+    mut scope: Scope,
 ) -> Result<(SessionFacts, String)> {
-    let mut scope = super::Scope::new(settings);
     let digest = each_record(file, |record, source| {
         let payload = &record["payload"];
         let cwd = match record["type"].as_str() {
+            // A fork can repeat metadata under its parent's ID.
             Some("session_meta") if source == 0 && payload["id"] != file.session_id => return,
             Some("session_meta" | "turn_context") => payload["cwd"].as_str(),
             _ => None,
@@ -173,12 +173,11 @@ pub(super) fn parse(
         }
         if payload["item"]["cwd"]
             .as_str()
-            .is_some_and(|path| settings.excludes_path(path))
+            .is_some_and(|path| !scope.allows_path(path))
         {
-            scope.redacted = true;
             return;
         }
-        absorb_record(&mut facts, record, source > 0, &mut scope)
+        absorb_record(&mut facts, record, &mut scope)
     })?;
     if scope.redacted {
         facts.title = None;
@@ -186,12 +185,7 @@ pub(super) fn parse(
     Ok((facts, digest))
 }
 
-fn absorb_record(
-    facts: &mut SessionFacts,
-    record: &Value,
-    delegated: bool,
-    scope: &mut super::Scope,
-) {
+fn absorb_record(facts: &mut SessionFacts, record: &Value, scope: &mut Scope) {
     let payload = &record["payload"];
     let kind = record["type"].as_str();
     let timestamp = record["timestamp"].as_str();
@@ -201,24 +195,20 @@ fn absorb_record(
         }
     }
     match kind {
-        Some("session_meta") if !delegated => absorb_meta(facts, payload),
-        Some("turn_context") if !delegated => {
+        Some("session_meta") if !scope.delegated() => absorb_meta(facts, payload),
+        Some("turn_context") if !scope.delegated() => {
             if let Some(cwd) = payload["cwd"].as_str() {
                 facts.cwd = Some(cwd.to_owned());
             }
         }
         Some("event_msg") if payload["type"].as_str() == Some("item_completed") => {
-            absorb_item(facts, &payload["item"], timestamp, delegated, scope)
+            absorb_item(facts, &payload["item"], timestamp, scope)
         }
         _ => {}
     }
 }
 
 fn absorb_meta(facts: &mut SessionFacts, meta: &Value) {
-    // A fork repeats the parent's metadata under the parent's id.
-    if meta["id"].as_str().is_some_and(|id| id != facts.session_id) {
-        return;
-    }
     if let Some(cwd) = meta["cwd"].as_str() {
         facts.cwd = Some(cwd.to_owned());
     }
@@ -230,18 +220,13 @@ fn absorb_meta(facts: &mut SessionFacts, meta: &Value) {
     }
 }
 
-fn absorb_item(
-    facts: &mut SessionFacts,
-    item: &Value,
-    timestamp: Option<&str>,
-    delegated: bool,
-    scope: &mut super::Scope,
-) {
+fn absorb_item(facts: &mut SessionFacts, item: &Value, timestamp: Option<&str>, scope: &mut Scope) {
+    let delegated = scope.delegated();
     match item["type"].as_str() {
         Some("UserMessage") if !delegated => absorb_prompt(facts, item),
         Some("AgentMessage") if !delegated => absorb_response(facts, item),
         Some("CommandExecution") => absorb_command(facts, item, timestamp, delegated),
-        Some("FileChange") => absorb_file_change(facts, item, delegated, scope),
+        Some("FileChange") => absorb_file_change(facts, item, scope),
         Some("McpToolCall") => absorb_mcp_call(facts, item, timestamp, delegated),
         _ => {}
     }
@@ -304,12 +289,7 @@ fn absorb_command(
     facts.commands.push(fact);
 }
 
-fn absorb_file_change(
-    facts: &mut SessionFacts,
-    item: &Value,
-    delegated: bool,
-    scope: &mut super::Scope,
-) {
+fn absorb_file_change(facts: &mut SessionFacts, item: &Value, scope: &mut Scope) {
     if item["status"].as_str() != Some("completed") {
         return;
     }
@@ -321,7 +301,7 @@ fn absorb_file_change(
             continue;
         }
         let path = path.strip_prefix("file://").unwrap_or(path);
-        record_file_change(facts, path, "apply_patch", delegated);
+        record_file_change(facts, path, "apply_patch", scope.delegated());
     }
 }
 
@@ -387,13 +367,11 @@ mod tests {
                 vec![],
             )
             .unwrap();
-        crate::ingest::parse_transcript(
-            &file,
-            &Settings {
-                retain_prompts,
-                ..Default::default()
-            },
-        )
+        crate::ingest::TranscriptFilter::new(&Settings {
+            retain_prompts,
+            ..Default::default()
+        })
+        .parse(&file)
         .unwrap()
         .0
     }
@@ -474,7 +452,9 @@ mod tests {
             retain_prompts: true,
             ..Settings::default()
         };
-        let (facts, _) = crate::ingest::parse_transcript(&file, &settings).unwrap();
+        let (facts, _) = crate::ingest::TranscriptFilter::new(&settings)
+            .parse(&file)
+            .unwrap();
         assert_eq!(facts.title.as_deref(), Some("allowed prompt"));
         assert_eq!(facts.prompts, ["allowed prompt"]);
         assert_eq!(facts.cwd.as_deref(), Some("/tmp/open"));
@@ -673,7 +653,8 @@ mod tests {
         );
         assert!(found[1].delegates.is_empty());
 
-        let facts = crate::ingest::parse_transcript(parent, &Settings::default())
+        let facts = crate::ingest::TranscriptFilter::new(&Settings::default())
+            .parse(parent)
             .unwrap()
             .0;
         assert_eq!(facts.prompts.len(), 1, "only the parent's prompts count");

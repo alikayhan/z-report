@@ -21,10 +21,10 @@ fn main() -> anyhow::Result<()> {
         .iter()
         .flat_map(|candidate| candidate.session_ids.iter().map(String::as_str))
         .collect();
-    let settings = store.settings()?;
+    let filter = ingest::TranscriptFilter::new(&store.settings()?);
     for id in session_ids {
         let Some(file) = files.get(id) else { continue };
-        if let Ok((facts, _)) = ingest::parse_transcript(file, &settings) {
+        if let Ok((facts, _)) = filter.parse(file) {
             sessions.push(facts);
         }
     }

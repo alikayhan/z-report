@@ -52,17 +52,30 @@ class EngineTests(unittest.TestCase):
         p=subprocess.run([str(ENGINE),'--data-dir',str(self.data),'rpc'],input=json.dumps({'protocol':1,'action':action,**kw}),capture_output=True,text=True,env=self.env,timeout=10)
         if check:self.assertEqual(p.returncode,0,p.stderr)
         return json.loads(p.stdout)
-    def fixture(self,id='session1',days=0,malformed=False,write_ok=True):
-        path=self.home/'.claude/projects/project'/f'{id}.jsonl';path.parent.mkdir(parents=True,exist_ok=True)
-        day=self.today-datetime.timedelta(days=days)
-        records=[{'type':'user','timestamp':f'{day}T12:00:00Z','message':{'role':'user','content':'Implement fixture'}},
-            {'type':'assistant','timestamp':f'{day}T12:01:00Z','message':{'role':'assistant','content':[{'type':'tool_use','id':'t1','name':'Write','input':{'file_path':'/fixture/file.rs'}}]}}]
-        records.append({"type": "user", "timestamp": f"{day}T12:01:01Z",
-                        "message": {"role": "user", "content": [
-                            {"type": "tool_result", "tool_use_id": "t1", "is_error": not write_ok}
-                        ]}})
-        path.write_text('\n'.join(json.dumps(r) for r in records)+ ('\n{bad' if malformed else '\n'))
+    def fixture(self, id="session1", days=0, malformed=False, write_ok=True, *,
+                cwd=None, write_cwd=None, prompt="Implement fixture"):
+        path = self.home / ".claude/projects/project" / f"{id}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        day = self.today - datetime.timedelta(days=days)
+        user = {"type": "user", "timestamp": f"{day}T12:00:00Z",
+                "message": {"role": "user", "content": prompt}}
+        write = {"type": "assistant", "timestamp": f"{day}T12:01:00Z",
+                 "message": {"role": "assistant", "content": [
+                     {"type": "tool_use", "id": "t1", "name": "Write",
+                      "input": {"file_path": "/fixture/file.rs"}}
+                 ]}}
+        result = {"type": "user", "timestamp": f"{day}T12:01:01Z",
+                  "message": {"role": "user", "content": [
+                      {"type": "tool_result", "tool_use_id": "t1", "is_error": not write_ok}
+                  ]}}
+        if cwd is not None:
+            user["cwd"] = cwd
+        if write_cwd is not None:
+            write["cwd"] = write_cwd
+        records = [user, write, result]
+        path.write_text("".join(json.dumps(r) + "\n" for r in records) + ("{bad" if malformed else ""))
         return path
+
     def start(self,**kw):
         result=self.rpc('read_start',owner='test',interactive=True,**kw)['data']
         if result:self.ids.append(result['read']['id']);return result['read']['id']
@@ -162,7 +175,7 @@ class EngineTests(unittest.TestCase):
         path=self.fixture();delegate=path.with_suffix('')/'subagents/broken.jsonl';delegate.parent.mkdir(parents=True);delegate.write_text('{broken')
         self.assertEqual(self.wait(self.start())['status'],'failed');self.assertEqual(self.calls(),[])
     def test_excluded_directory_never_reaches_evaluator(self):
-        path=self.fixture();lines=[json.loads(line) for line in path.read_text().splitlines()];lines[0]['cwd']='/private/excluded/project';path.write_text('\n'.join(map(json.dumps,lines)))
+        self.fixture(cwd="/private/excluded/project")
         self.rpc('update_settings',patch={'excluded_repos':['/private/excluded']})
         self.assertEqual(self.wait(self.start())['status'],'completed');self.assertEqual(self.calls(),[])
     def test_existing_older_journal_is_left_for_the_desktop_app(self):
@@ -212,10 +225,7 @@ class EngineTests(unittest.TestCase):
 
     def test_exclusion_change_stops_unsent_days_until_rescan(self):
         self.fixture("first", days=1)
-        path = self.fixture("second")
-        records = [json.loads(line) for line in path.read_text().splitlines()]
-        records[0]["cwd"] = "/excluded"
-        path.write_text("".join(json.dumps(r) + "\n" for r in records))
+        self.fixture("second", cwd="/excluded")
         self.control(delay=1)
         read = self.start()
         self.wait_calls()
@@ -249,12 +259,7 @@ class EngineTests(unittest.TestCase):
         self.assertIn("/fixture/delegated.rs", self.sql("SELECT facts FROM sessions")[0][0])
 
     def test_moving_out_of_excluded_project_does_not_expose_earlier_prompt(self):
-        path = self.fixture()
-        records = [json.loads(line) for line in path.read_text().splitlines()]
-        records[0]["cwd"] = "/excluded/project"
-        records[0]["message"]["content"] = "Excluded prompt"
-        records[1]["cwd"] = "/allowed"
-        path.write_text("".join(json.dumps(r) + "\n" for r in records))
+        self.fixture(cwd="/excluded/project", write_cwd="/allowed", prompt="Excluded prompt")
         self.rpc("update_settings", patch={"excluded_repos": ["/excluded"]})
         self.assertEqual(self.wait(self.start())["status"], "completed")
         self.assertEqual(len(self.calls()), 1)

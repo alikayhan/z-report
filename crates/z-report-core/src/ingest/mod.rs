@@ -42,30 +42,92 @@ struct Discovery {
     diagnostics: Vec<String>,
 }
 
-pub fn parse_transcript(
-    file: &DiscoveredFile,
-    settings: &Settings,
-) -> Result<(SessionFacts, String)> {
-    let facts = SessionFacts {
-        session_id: file.session_id.clone(),
-        agent: file.agent,
-        file_path: file.path.to_string_lossy().to_string(),
-        title: file.title.clone(),
-        ..Default::default()
-    };
-    let (mut facts, digest) = match file.agent {
-        Agent::Claude => claude::parse(file, facts, settings)?,
-        Agent::Codex => codex::parse(file, facts, settings)?,
-    };
-    facts.files_changed.sort_by(|a, b| a.path.cmp(&b.path));
-    if !settings.retain_prompts {
-        facts.prompts.clear();
-        facts.final_response = None;
-        facts.title = None;
-    } else if facts.title.is_none() {
-        facts.title = facts.prompts.first().and_then(|prompt| clean_title(prompt));
+// Resolve configured directories once per scan. Keep the original paths for
+// direct matches even when an excluded directory is a symlink.
+pub struct TranscriptFilter {
+    roots: Vec<(PathBuf, PathBuf)>,
+    retain_prompts: bool,
+}
+
+impl TranscriptFilter {
+    pub fn new(settings: &Settings) -> Self {
+        let roots = settings
+            .excluded_repos
+            .iter()
+            .map(|dir| {
+                let path = PathBuf::from(dir);
+                let resolved = resolve(&path);
+                (path, resolved)
+            })
+            .collect();
+        Self {
+            roots,
+            retain_prompts: settings.retain_prompts,
+        }
     }
-    Ok((facts, digest))
+
+    fn excludes_path(&self, path: &str) -> bool {
+        if self.roots.is_empty() {
+            return false;
+        }
+        let decoded;
+        let path = if let Some(uri) = path.strip_prefix("file://") {
+            decoded = percent_encoding::percent_decode_str(uri).decode_utf8_lossy();
+            decoded.as_ref()
+        } else {
+            path
+        };
+        let path = Path::new(path);
+        if self.roots.iter().any(|(dir, _)| path.starts_with(dir)) {
+            return true;
+        }
+        let resolved = resolve(path);
+        self.roots.iter().any(|(_, dir)| resolved.starts_with(dir))
+    }
+
+    pub fn excludes(&self, facts: &SessionFacts) -> bool {
+        [facts.repo_root.as_deref(), facts.cwd.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|path| self.excludes_path(path))
+    }
+
+    pub fn parse(&self, file: &DiscoveredFile) -> Result<(SessionFacts, String)> {
+        let facts = SessionFacts {
+            session_id: file.session_id.clone(),
+            agent: file.agent,
+            file_path: file.path.to_string_lossy().to_string(),
+            title: file.title.clone(),
+            ..Default::default()
+        };
+        let scope = Scope::new(self);
+        let (mut facts, digest) = match file.agent {
+            Agent::Claude => claude::parse(file, facts, scope)?,
+            Agent::Codex => codex::parse(file, facts, scope)?,
+        };
+        facts.files_changed.sort_by(|a, b| a.path.cmp(&b.path));
+        if !self.retain_prompts {
+            facts.clear_excerpts();
+        } else if facts.title.is_none() {
+            facts.title = facts.prompts.first().and_then(|prompt| clean_title(prompt));
+        }
+        Ok((facts, digest))
+    }
+}
+
+fn resolve(path: &Path) -> PathBuf {
+    // Removed files can still contain ".." in the recorded path.
+    path.canonicalize().unwrap_or_else(|_| {
+        let mut out = PathBuf::new();
+        for component in path.components() {
+            if component == std::path::Component::ParentDir {
+                out.pop();
+            } else {
+                out.push(component);
+            }
+        }
+        out
+    })
 }
 
 fn home() -> PathBuf {
@@ -155,7 +217,7 @@ fn each_record(file: &DiscoveredFile, mut visit: impl FnMut(&Value, usize)) -> R
 
 // CWD persists across records within a transcript, but never between siblings.
 struct Scope<'a> {
-    settings: &'a Settings,
+    filter: &'a TranscriptFilter,
     source: usize,
     cwd: Option<String>,
     excluded: bool,
@@ -164,9 +226,9 @@ struct Scope<'a> {
 }
 
 impl<'a> Scope<'a> {
-    fn new(settings: &'a Settings) -> Self {
+    fn new(filter: &'a TranscriptFilter) -> Self {
         Self {
-            settings,
+            filter,
             source: 0,
             cwd: None,
             excluded: false,
@@ -175,20 +237,27 @@ impl<'a> Scope<'a> {
         }
     }
 
-    fn allows_file(&mut self, path: &str) -> bool {
-        if self.settings.excluded_repos.is_empty() {
-            return true;
-        }
-        let excluded = if path.starts_with("file://") || Path::new(path).is_absolute() {
-            self.settings.excludes_path(path)
-        } else if let Some(cwd) = &self.cwd {
-            self.settings
-                .excludes_path(&Path::new(cwd).join(path).to_string_lossy())
-        } else {
-            self.settings.excludes_path(path)
-        };
+    fn delegated(&self) -> bool {
+        self.source != 0
+    }
+
+    fn allows_path(&mut self, path: &str) -> bool {
+        let excluded = self.filter.excludes_path(path);
         self.redacted |= excluded;
         !excluded
+    }
+
+    fn allows_file(&mut self, path: &str) -> bool {
+        if self.filter.roots.is_empty() {
+            return true;
+        }
+        if !path.starts_with("file://") && Path::new(path).is_relative() {
+            if let Some(cwd) = &self.cwd {
+                let absolute = Path::new(cwd).join(path);
+                return self.allows_path(&absolute.to_string_lossy());
+            }
+        }
+        self.allows_path(path)
     }
 
     fn allows(&mut self, source: usize, cwd: Option<&str>) -> bool {
@@ -200,7 +269,7 @@ impl<'a> Scope<'a> {
         if let Some(path) = cwd {
             if Some(path) != self.cwd.as_deref() {
                 self.cwd = Some(path.to_owned());
-                self.excluded = self.settings.excludes_path(path);
+                self.excluded = self.filter.excludes_path(path);
             }
         }
         self.parent_redacted |= source == 0 && self.excluded;
@@ -511,7 +580,8 @@ mod tests {
             excluded_repos: vec!["/private/work".into()],
             ..Settings::default()
         };
-        let mut scope = Scope::new(&settings);
+        let filter = TranscriptFilter::new(&settings);
+        let mut scope = Scope::new(&filter);
         assert!(scope.allows(0, Some("/work")));
         assert!(!scope.allows(1, Some("/private/work")));
         assert!(!scope.allows(1, None));

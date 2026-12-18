@@ -1,7 +1,7 @@
 use super::{
     clean_title, command_fact, each_record, external_action, home, is_transcript, named_branch,
     push_prompt, record_file_change, set_final_response, update_timestamps, DiscoveredFile,
-    Discovery,
+    Discovery, Scope,
 };
 use crate::models::*;
 use anyhow::Result;
@@ -42,36 +42,47 @@ pub(super) fn discover(discovery: &mut Discovery) -> Vec<DiscoveredFile> {
     out
 }
 
-#[derive(Default)]
-struct Parse {
+// Parent and delegated transcripts can reuse tool IDs.
+type ToolId = (usize, String);
+
+struct Parse<'a> {
     facts: SessionFacts,
-    commands: Vec<(String, CommandFact)>,
-    actions: Vec<(String, ExternalAction)>,
-    edits: Vec<(String, String, String, bool)>,
-    results: HashMap<String, bool>,
-    source: usize,
+    scope: Scope<'a>,
+    commands: Vec<(ToolId, CommandFact)>,
+    actions: Vec<(ToolId, ExternalAction)>,
+    edits: Vec<(ToolId, String, String, bool)>,
+    results: HashMap<ToolId, bool>,
     pr_urls: HashSet<String>,
+}
+
+impl Parse<'_> {
+    fn tool_id(&self, id: &str) -> ToolId {
+        (self.scope.source, id.to_owned())
+    }
 }
 
 // Transcript JSONL is undocumented; unknown records and missing fields are ignored.
 pub(super) fn parse(
     file: &DiscoveredFile,
     facts: SessionFacts,
-    settings: &Settings,
+    scope: Scope,
 ) -> Result<(SessionFacts, String)> {
     let mut p = Parse {
         facts,
-        ..Default::default()
+        scope,
+        commands: Vec::new(),
+        actions: Vec::new(),
+        edits: Vec::new(),
+        results: HashMap::new(),
+        pr_urls: HashSet::new(),
     };
-    let mut scope = super::Scope::new(settings);
     let digest = each_record(file, |record, source| {
-        if scope.allows(source, record["cwd"].as_str()) {
-            p.source = source;
-            absorb_record(&mut p, record, &mut scope);
+        if p.scope.allows(source, record["cwd"].as_str()) {
+            absorb_record(&mut p, record);
         }
     })?;
     // Generated titles describe the opening prompt, which may have been excluded.
-    if scope.redacted {
+    if p.scope.redacted {
         p.facts.title = None;
     }
 
@@ -84,7 +95,7 @@ pub(super) fn parse(
         ..
     } = p;
     // A request alone is not proof of success. Match results within their source file.
-    let succeeded = |id: &str| results.get(id) == Some(&true);
+    let succeeded = |id: &ToolId| results.get(id) == Some(&true);
     for (id, path, tool, delegated) in edits {
         if succeeded(&id) {
             record_file_change(&mut facts, &path, &tool, delegated);
@@ -107,16 +118,16 @@ pub(super) fn parse(
     Ok((facts, digest))
 }
 
-fn absorb_record(p: &mut Parse, record: &Value, scope: &mut super::Scope) {
+fn absorb_record(p: &mut Parse, record: &Value) {
     match record["type"].as_str() {
-        Some("ai-title") if p.source == 0 => {
+        Some("ai-title") if !p.scope.delegated() => {
             if let Some(title) = record["aiTitle"].as_str().and_then(clean_title) {
                 p.facts.title = Some(title);
             }
         }
         Some("pr-link") => absorb_pr_link(p, record),
         Some(kind @ ("user" | "assistant")) => {
-            let delegated = p.source > 0 || record["isSidechain"].as_bool() == Some(true);
+            let delegated = p.scope.delegated() || record["isSidechain"].as_bool() == Some(true);
             if let Some(timestamp) = record["timestamp"].as_str() {
                 update_timestamps(&mut p.facts, timestamp);
             }
@@ -126,7 +137,7 @@ fn absorb_record(p: &mut Parse, record: &Value, scope: &mut super::Scope) {
             if kind == "user" {
                 absorb_user(p, record, delegated);
             } else {
-                absorb_assistant(p, record, delegated, scope);
+                absorb_assistant(p, record, delegated);
             }
         }
         _ => {}
@@ -191,25 +202,21 @@ fn absorb_user(p: &mut Parse, record: &Value, delegated: bool) {
     for block in blocks {
         if block["type"].as_str() == Some("tool_result") {
             if let Some(id) = block["tool_use_id"].as_str() {
-                p.results.insert(
-                    format!("{}:{id}", p.source),
-                    block["is_error"].as_bool() != Some(true),
-                );
+                p.results
+                    .insert(p.tool_id(id), block["is_error"].as_bool() != Some(true));
             }
         }
     }
 }
 
-fn absorb_assistant(p: &mut Parse, record: &Value, delegated: bool, scope: &mut super::Scope) {
+fn absorb_assistant(p: &mut Parse, record: &Value, delegated: bool) {
     let Some(blocks) = record["message"]["content"].as_array() else {
         return;
     };
     for block in blocks {
         match block["type"].as_str() {
             Some("text") => absorb_response(p, block, delegated),
-            Some("tool_use") => {
-                absorb_tool_use(p, block, record["timestamp"].as_str(), delegated, scope)
-            }
+            Some("tool_use") => absorb_tool_use(p, block, record["timestamp"].as_str(), delegated),
             _ => {}
         }
     }
@@ -221,17 +228,11 @@ fn absorb_response(p: &mut Parse, block: &Value, delegated: bool) {
     }
 }
 
-fn absorb_tool_use(
-    p: &mut Parse,
-    block: &Value,
-    timestamp: Option<&str>,
-    delegated: bool,
-    scope: &mut super::Scope,
-) {
+fn absorb_tool_use(p: &mut Parse, block: &Value, timestamp: Option<&str>, delegated: bool) {
     let Some(id) = block["id"].as_str() else {
         return;
     };
-    let id = format!("{}:{id}", p.source);
+    let id = p.tool_id(id);
     let name = block["name"].as_str().unwrap_or("");
     let input = &block["input"];
     match name {
@@ -252,7 +253,7 @@ fn absorb_tool_use(
             let Some(path) = input["file_path"].as_str() else {
                 return;
             };
-            if !scope.allows_file(path) {
+            if !p.scope.allows_file(path) {
                 return;
             }
             p.edits
@@ -299,13 +300,11 @@ mod tests {
                 delegates,
             )
             .expect("fixture exists");
-        crate::ingest::parse_transcript(
-            &file,
-            &Settings {
-                retain_prompts,
-                ..Default::default()
-            },
-        )
+        crate::ingest::TranscriptFilter::new(&Settings {
+            retain_prompts,
+            ..Default::default()
+        })
+        .parse(&file)
         .map(|(facts, _)| facts)
     }
 
