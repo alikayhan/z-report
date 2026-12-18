@@ -155,18 +155,27 @@ impl Store {
         run: Option<&EvalRun>,
     ) -> Result<()> {
         self.transaction(|| {
-            self.delete_pending_for_sessions(day, &versions.iter().map(|(id,_)| id.clone()).collect::<Vec<_>>())?;
-            for c in candidates { self.insert_candidate(c)?; }
+            let ids: Vec<_> = versions.iter().map(|(id, _)| id.as_str()).collect();
+            self.delete_pending_for_sessions(day, &ids)?;
+            for candidate in candidates {
+                self.insert_candidate(candidate)?;
+            }
             self.mark_snapshots(versions)?;
-            let mut evidence = self.conn.prepare("INSERT OR REPLACE INTO read_evidence(cycle_id, session_id, content_hash) VALUES(?1,?2,?3)")?;
+            let mut evidence = self.conn.prepare(
+                "INSERT OR REPLACE INTO read_evidence(cycle_id, session_id, content_hash)
+                 VALUES(?1, ?2, ?3)",
+            )?;
             for (id, hash) in versions {
-                evidence.execute(params![cycle,id,hash])?;
+                evidence.execute(params![cycle, id, hash])?;
             }
             if let Some(run) = run {
                 self.write_cycle_run(cycle, run)?;
             }
-            self.conn.execute("UPDATE read_cycles SET completed_days=completed_days+1, candidate_count=candidate_count+?2, message=?3 WHERE id=?1",
-                params![cycle, candidates.len() as i64, format!("Evaluated {day}")])?;
+            self.conn.execute(
+                "UPDATE read_cycles SET completed_days=completed_days+1,
+                   candidate_count=candidate_count+?2, message=?3 WHERE id=?1",
+                params![cycle, candidates.len() as i64, format!("Evaluated {day}")],
+            )?;
             Ok(())
         })
     }

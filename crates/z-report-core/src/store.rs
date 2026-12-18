@@ -469,21 +469,18 @@ impl Store {
         Ok(())
     }
 
-    pub fn delete_pending_for_sessions(&self, day: &str, session_ids: &[String]) -> Result<()> {
-        let sql = format!(
-            "SELECT {} FROM candidates WHERE day=?1 AND status='pending' AND protected=0",
-            Self::CANDIDATE_COLS
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(params![day], Self::row_to_candidate)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for c in rows {
-            if !c.session_ids.is_empty() && c.session_ids.iter().all(|s| session_ids.contains(s)) {
-                self.conn
-                    .execute("DELETE FROM candidates WHERE id=?1", params![c.id])?;
-            }
-        }
+    fn delete_pending_for_sessions(&self, day: &str, session_ids: &[&str]) -> Result<()> {
+        // Keep a grouped card if any member is absent from this replacement.
+        self.conn.execute(
+            "DELETE FROM candidates
+             WHERE day=?1 AND status='pending' AND protected=0
+               AND json_array_length(session_ids)>0
+               AND NOT EXISTS (
+                   SELECT 1 FROM json_each(candidates.session_ids) AS member
+                   WHERE member.value NOT IN (SELECT value FROM json_each(?2))
+               )",
+            params![day, serde_json::to_string(session_ids)?],
+        )?;
         Ok(())
     }
 
@@ -979,11 +976,11 @@ mod tests {
             .map(|(_, facts, _)| facts.session_id)
             .collect();
         assert_eq!(refreshed, ["a", "b", "c"]);
-        store
-            .delete_pending_for_sessions(day, &["a".into()])
-            .unwrap();
+        store.delete_pending_for_sessions(day, &["a"]).unwrap();
         assert_eq!(store.candidates_by_status("pending").unwrap().len(), 3);
-        store.delete_pending_for_sessions(day, &refreshed).unwrap();
+        store
+            .delete_pending_for_sessions(day, &["a", "b", "c"])
+            .unwrap();
         assert_eq!(store.candidates_by_status("pending").unwrap().len(), 1);
         assert_eq!(store.candidate("cd").unwrap().title, "Human title");
     }
