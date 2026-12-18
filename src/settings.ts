@@ -86,32 +86,33 @@ export function renderSettings() {
       </div>
     </div>`;
 
-  const bind = (id: string, change: (value: string) => Partial<Settings>) => {
-    const el = document.getElementById(id) as HTMLInputElement | HTMLTextAreaElement;
-    el.addEventListener("change", async () => {
-      const patch = change(el instanceof HTMLInputElement && el.type === "checkbox" ? String(el.checked) : el.value);
-      try {
-        await api.setSettings(patch);
-        Object.assign(s, patch);
-        await refreshOverview();
-      } catch (error) {
-        toast(String(error));
-        await loadSettings();
-        renderSettings();
-      }
-    });
+  const bind = (id: string, change: (field: HTMLInputElement) => Partial<Settings>) => {
+    const field = $<HTMLInputElement>(id);
+    field.addEventListener("change", () => void save(change(field)));
   };
-  bind("set-zread", (v) => ({ zread_time: v || "18:00" }));
-  bind("set-scan", (v) => ({ scan_interval_min: Math.max(5, Number(v) || 30) }));
-  bind("set-prompts", (v) => ({ retain_prompts: v === "true" }));
-  bind("set-retention", (v) => ({ retention_days: Math.max(0, Number(v) || 0) }));
-  bind("set-repos", (v) => ({ excluded_repos: v.split("\n").map((l) => l.trim()).filter(Boolean) }));
-  bind("set-auto-catchup", (v) => ({ auto_catchup: v === "true" }));
-  bind("set-cost-limit", (v) => ({ cost_limit_enabled: v === "true" }));
-}
 
-async function loadRuns() {
-  state.evalRuns = await api.evalRuns();
+  const save = async (patch: Partial<Settings>) => {
+    try {
+      await api.setSettings(patch);
+      Object.assign(s, patch);
+      await refreshOverview();
+    } catch (error) {
+      toast(String(error));
+      await loadSettings();
+      renderSettings();
+    }
+  };
+
+  bind("#set-zread", ({ value }) => ({ zread_time: value || "18:00" }));
+  bind("#set-scan", ({ value }) => ({ scan_interval_min: Math.max(5, Number(value) || 30) }));
+  bind("#set-prompts", ({ checked }) => ({ retain_prompts: checked }));
+  bind("#set-retention", ({ value }) => ({ retention_days: Math.max(0, Number(value) || 0) }));
+  bind("#set-auto-catchup", ({ checked }) => ({ auto_catchup: checked }));
+  bind("#set-cost-limit", ({ checked }) => ({ cost_limit_enabled: checked }));
+  const repos = $<HTMLTextAreaElement>("#set-repos");
+  repos.addEventListener("change", () => void save({
+    excluded_repos: repos.value.split("\n").map((line) => line.trim()).filter(Boolean),
+  }));
 }
 
 function renderRuns(runs: EvalRun[], metered: boolean, tool: string): string {
@@ -137,8 +138,7 @@ function renderRuns(runs: EvalRun[], metered: boolean, tool: string): string {
 }
 
 export async function loadSettings() {
-  const [settings] = await Promise.all([api.getSettings(), loadRuns()]);
-  state.settings = settings;
+  [state.settings, state.evalRuns] = await Promise.all([api.getSettings(), api.evalRuns()]);
 }
 
 export function bindSettingsEvents() {

@@ -1,4 +1,4 @@
-import type { Candidate, EvalRun, JournalEntry, Overview, Settings } from "./types";
+import type { Candidate, EvalRun, JournalEntry, Overview, Settings, UpdateProgress } from "./types";
 
 export type View = "review" | "journal" | "export" | "settings";
 
@@ -23,5 +23,5 @@ export const state = {
   evalRuns: [] as EvalRun[],
   lastError: "",
   updateBusy: false,
-  updateProgress: null as { downloaded: number; total: number | null } | null,
+  updateProgress: null as UpdateProgress | null,
 };

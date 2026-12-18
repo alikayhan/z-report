@@ -1,4 +1,4 @@
-import { api, type Overview } from "./api";
+import { api, type Overview, type UpdateProgress } from "./api";
 import { state } from "./state";
 import { $, esc, escAttr, relTime, handleAction, toast } from "./ui";
 
@@ -34,11 +34,15 @@ function iconButton(act: string, label: string, svg: string): string {
   return `<button class="update-btn" data-act="${act}" title="${escAttr(label)}" aria-label="${escAttr(label)}">${svg}</button>`;
 }
 
-export function progressPct(p: { downloaded: number; total: number | null } | null): number | null {
+function progressPct(p: UpdateProgress | null): number | null {
   return p?.total ? Math.min(100, Math.round((p.downloaded / p.total) * 100)) : null;
 }
 
-export function applyProgress(btn: HTMLElement, pct: number | null) {
+export function setUpdateProgress(progress: UpdateProgress) {
+  state.updateProgress = progress;
+  const btn = document.getElementById("update-btn");
+  if (!btn) return;
+  const pct = progressPct(progress);
   btn.classList.toggle("indeterminate", pct == null);
   btn.style.setProperty("--p", `${pct ?? 100}%`);
 }

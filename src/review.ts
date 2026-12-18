@@ -116,7 +116,7 @@ function startEdit() {
   if (!c) return;
   state.draft = { ...c, outcomes: [...c.outcomes] };
   renderReceipt();
-  ($("#edit-title") as HTMLInputElement).focus();
+  $<HTMLInputElement>("#edit-title").focus();
 }
 
 function renderReceipt() {
@@ -299,8 +299,8 @@ async function handleAct(act: string) {
     case "save-edit": {
       const draft = state.draft;
       if (!draft) break;
-      const title = ($("#edit-title") as HTMLInputElement).value.trim();
-      const contribution = ($("#edit-body") as HTMLTextAreaElement).value.trim();
+      const title = draft.title.trim();
+      const contribution = draft.contribution.trim();
       if (!title) {
         toast("Enter a title before saving");
         return;
@@ -446,6 +446,6 @@ export function bindKeyboardEvents() {
     }
     if (e.key === "a") approveSelected();
     else if (e.key === "x") discardSelected();
-    else if (e.key === "e" && !editing()) startEdit();
+    else if (e.key === "e") startEdit();
   });
 }

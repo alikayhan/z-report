@@ -1,4 +1,4 @@
-import { levelLabel, type PrLink } from "./api";
+import { levelLabel, type Outcome, type PrLink } from "./api";
 import { state } from "./state";
 
 export const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
@@ -112,7 +112,7 @@ export function sessionCodes(ids: string[]): string {
   return shown.join(" · ") + extra;
 }
 
-export function outcomeRow(o: { claim: string; evidence_level: number; verified: boolean }, lead?: string): string {
+export function outcomeRow(o: Outcome, lead?: string): string {
   const mark =
     lead ??
     (o.verified
