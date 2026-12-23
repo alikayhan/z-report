@@ -78,38 +78,6 @@ until a new scan. Exclusions cannot detect sensitive text pasted into an allowed
 The evaluator uses read-only tools, an ephemeral session, and a working directory
 holding only the evidence package.
 
-## Claude Code mod
-
-`/z-report` opens the same review queue and journal in a Claude Code pane. In the terminal,
-it opens beside your session, here reviewing a candidate:
-
-<p align="center">
-  <img src="docs/screenshots/mod-terminal-review.webp" width="720" alt="The Z Report review queue in a Claude Code terminal pane, showing a candidate with its outcomes and the approve, edit, and discard buttons">
-</p>
-
-In the Code tab of the Claude desktop app, it opens as a side panel, here exporting a date
-range to Markdown:
-
-<p align="center">
-  <img src="docs/screenshots/mod-desktop-export.webp" width="720" alt="The Z Report export view in the Code tab of the Claude desktop app, with a date range and the Markdown preview">
-</p>
-
-It needs Claude Code 2.1.273 or newer with `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1` set, and,
-if you also use the Z Report app, Z Report 0.2.3 or later opened once. The Claude desktop
-app doesn't read your shell environment, so set the flag in `~/.claude/settings.json`:
-
-```json
-{ "env": { "CLAUDE_CODE_ENABLE_FUNCTION_HOOKS": "1" } }
-```
-
-```sh
-claude plugin marketplace add alikayhan/z-report
-claude plugin install z-report@z-report
-```
-
-If you added the archived `alikayhan/z-report-releases` marketplace before 0.3.0, run
-`claude plugin marketplace remove z-report` first.
-
 ## Development
 
 Use stable Rust and Node 22.12+ on Apple Silicon. Install Claude Code or Codex for live evaluations.
@@ -120,12 +88,10 @@ npm run tauri dev      # run the app
 npm run dev            # UI only, in a browser against fixture data (src/mock.ts)
 npm run build          # type-check and build the desktop frontend
 cargo test --locked --workspace # backend tests
-npm run mod:test       # engine tests plus the CLI integration suite
-npm run mod:check      # mod type check and hook tests
-npm run mod:package    # signed plugin and local marketplace, under dist/claude-code-mod/
+npm run test:engine    # engine tests plus the CLI integration suite
 ```
 
-Pull requests run the frontend build, mod checks, Rust formatting and Clippy,
+Pull requests run the frontend build, Rust formatting and Clippy,
 workspace tests, CLI integration tests, and dependency checks on macOS. The CLI
 tests use a temporary database, fixture transcripts, and local stand-ins for both evaluators.
 

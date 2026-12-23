@@ -47,9 +47,8 @@ jobs:
           npm ci
           npm run build
           cargo test --locked --release --workspace --target aarch64-apple-darwin
-          cargo build --locked -p z-report-cli
-          python3 crates/z-report-cli/tests/integration.py
-          npm run mod:typecheck
+          cargo build --locked --release --workspace --bin z-report-engine --target aarch64-apple-darwin
+          Z_REPORT_TEST_ENGINE="$PWD/target/aarch64-apple-darwin/release/z-report-engine" python3 crates/z-report-cli/tests/integration.py
 
       - name: Import Developer ID certificate
         env:
@@ -94,14 +93,6 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
-      - name: Package and notarize Claude Code mod
-        run: npm run mod:package
-        env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_KEY_PATH: ${{ env.APPLE_API_KEY_PATH }}
-
       - name: Verify app signature and staple
         run: |
           set -euo pipefail
@@ -131,7 +122,6 @@ jobs:
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
           mkdir -p release-assets
-          cp dist/claude-code-mod/*.zip release-assets/
           cp "$BUNDLE_DIR"/dmg/*.dmg "release-assets/Z-Report_${VERSION}_aarch64.dmg"
           cp "$BUNDLE_DIR"/macos/*.app.tar.gz "release-assets/Z-Report_${VERSION}_aarch64.app.tar.gz"
           cp "$BUNDLE_DIR"/macos/*.app.tar.gz.sig "release-assets/Z-Report_${VERSION}_aarch64.app.tar.gz.sig"
@@ -182,25 +172,6 @@ jobs:
             --title "Z Report ${VERSION}" --notes-file notes.md
           gh release upload "$TAG" release-assets/*
           gh release edit "$TAG" --draft=false --latest
-
-          ZIP="z-report-${VERSION}-aarch64-apple-darwin.zip"
-          ZIP_SHA=$(shasum -a 256 "release-assets/$ZIP" | cut -d' ' -f1)
-          jq -n \
-            --arg version "$VERSION" \
-            --arg url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${ZIP}" \
-            --arg sha "$ZIP_SHA" \
-            '{name: "z-report", owner: {name: "Z Report"},
-              plugins: [{name: "z-report",
-                         description: "An evidence-backed journal of local Claude Code and Codex work",
-                         version: $version,
-                         source: {source: "archive", url: $url, sha256: $sha}}]}' \
-            > marketplace.json
-          MANIFEST="repos/${GITHUB_REPOSITORY}/contents/.claude-plugin/marketplace.json"
-          EXISTING=$(gh api "$MANIFEST" --jq .sha 2>/dev/null || true)
-          gh api -X PUT "$MANIFEST" \
-            -f message="Point the marketplace at z-report ${VERSION}" \
-            -f content="$(base64 < marketplace.json | tr -d '\n')" \
-            ${EXISTING:+-f sha="$EXISTING"} > /dev/null
         env:
           GH_TOKEN: ${{ github.token }}
 
