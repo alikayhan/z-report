@@ -144,13 +144,13 @@ fn cli_command(agent: Agent, settings: &Settings) -> Result<Command> {
         Agent::Claude => "ANTHROPIC_API_KEY",
         Agent::Codex => "OPENAI_API_KEY",
     });
-    cmd.env("Z_REPORT_EVALUATOR", "1");
+    // Users set this flag for their own mods, which must not load into an evaluation.
     cmd.env_remove("CLAUDE_CODE_ENABLE_FUNCTION_HOOKS");
     cmd.stdin(Stdio::null());
     Ok(cmd)
 }
 
-pub fn discover(settings: &Settings) -> Vec<EvaluatorInfo> {
+fn discover(settings: &Settings) -> Vec<EvaluatorInfo> {
     let mut evaluators = Availability::default().evaluators;
     for info in &mut evaluators {
         info.found = find_cli(info.agent, settings).is_ok();

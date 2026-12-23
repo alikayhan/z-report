@@ -116,7 +116,6 @@ const settings: Settings = {
   claude_path: null,
   retention_days: 90,
   cost_limit_enabled: true,
-  auto_catchup: true,
 };
 
 const runs: EvalRun[] = [

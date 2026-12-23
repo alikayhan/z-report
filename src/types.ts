@@ -114,7 +114,6 @@ export interface Settings {
   claude_path: string | null;
   retention_days: number;
   cost_limit_enabled: boolean;
-  auto_catchup: boolean;
 }
 
 export interface UpdateProgress {

@@ -33,7 +33,7 @@ fn tick(app: &AppHandle) {
 
     // The evaluator scans first, so avoid walking the same files twice.
     if read_due {
-        // Avoid queuing a busy read every tick while the CLI owns the lock.
+        // Avoid queuing a busy read every tick while another read or a merge rewrite holds the lock.
         let available = z_report_core::engine::lock(&state.store.lock().unwrap(), "read").is_ok();
         if available {
             let _ = pipeline::evaluate_pending(app, "zread");
