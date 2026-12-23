@@ -19,14 +19,13 @@ pub fn scan(app: &AppHandle) -> Result<u32> {
 pub fn evaluate_pending(app: &AppHandle, kind: &str) -> Result<usize> {
     let state = app.state::<AppState>();
     let id = z_report_core::engine::new_id();
-    state.store.lock().unwrap().queue_read(
-        &id,
-        kind,
-        "desktop",
-        &jiff::Timestamp::now().to_string(),
-    )?;
+    state
+        .store
+        .lock()
+        .unwrap()
+        .queue_read(&id, kind, &jiff::Timestamp::now().to_string())?;
     let _ = app.emit("zr:evaluating", true);
-    let result = z_report_core::engine::run_read(&state, &id, false, &|read| {
+    let result = z_report_core::engine::run_read(&state, &id, &|read| {
         let _ = app.emit("zr:read", read);
         let _ = app.emit("zr:refresh", ());
     });

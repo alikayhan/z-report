@@ -50,16 +50,6 @@ impl Store {
     }
 
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        Self::open_with(path, true)
-    }
-
-    // The upgrade locks out older desktop apps, so only the desktop app may
-    // upgrade an existing journal; other clients may still create a fresh one.
-    pub fn open_without_upgrade<P: AsRef<Path>>(path: P) -> Result<Self> {
-        Self::open_with(path, false)
-    }
-
-    fn open_with<P: AsRef<Path>>(path: P, upgrade: bool) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let conn = Connection::open(&path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -68,17 +58,6 @@ impl Store {
             version <= i64::from(DATABASE_VERSION),
             "Database requires a newer Z Report engine (schema {version})"
         );
-        if !upgrade && version < i64::from(DATABASE_VERSION) {
-            let empty: bool =
-                conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_master)", [], |r| {
-                    r.get(0)
-                })?;
-            anyhow::ensure!(
-                empty,
-                "Your journal uses an older schema. Update the Z Report app to {} or later and open it once, then try again.",
-                env!("CARGO_PKG_VERSION")
-            );
-        }
         conn.create_scalar_function(
             "zreport_writer_version",
             0,
@@ -256,8 +235,7 @@ impl Store {
             .unwrap_or_default())
     }
 
-    // Both clients may have an older settings screen open. Merge only the
-    // requested fields while holding the same lock as the privacy cleanup.
+    // Merge only the requested fields while holding the same lock as the privacy cleanup.
     pub fn patch_settings(&self, patch: &serde_json::Value) -> Result<Settings> {
         let changes = patch
             .as_object()
@@ -1115,7 +1093,7 @@ mod tests {
             .unwrap();
         s.edit_candidate("edited", Some(0), "Human title", "Human contribution", &[])
             .unwrap();
-        s.queue_read("read", "xread", "test", "2026-09-15T10:00:00Z")
+        s.queue_read("read", "xread", "2026-09-15T10:00:00Z")
             .unwrap();
         s.replace_day(
             "read",
@@ -1146,7 +1124,7 @@ mod tests {
             .unwrap();
         s.insert_candidate(&candidate("old", "2026-09-15", "pending"))
             .unwrap();
-        s.queue_read("read", "xread", "test", "2026-09-15T10:00:00Z")
+        s.queue_read("read", "xread", "2026-09-15T10:00:00Z")
             .unwrap();
         s.conn.execute_batch("CREATE TRIGGER reject_evidence BEFORE INSERT ON read_evidence BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
         assert!(s
@@ -1210,33 +1188,6 @@ mod tests {
     }
 
     #[test]
-    fn only_upgrading_opens_migrate_an_existing_journal() {
-        let path = std::env::temp_dir().join(format!("zreport-{}.db", crate::engine::new_id()));
-        let raw = Connection::open(&path).unwrap();
-        raw.execute_batch("CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-            .unwrap();
-        drop(raw);
-        let err = Store::open_without_upgrade(&path).err().unwrap();
-        assert!(err.to_string().contains("older schema"));
-        let raw = Connection::open(&path).unwrap();
-        let version: i64 = raw
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(version, 0);
-        raw.execute("INSERT INTO kv VALUES('k','v')", []).unwrap();
-        drop(raw);
-        drop(Store::open(&path).unwrap());
-        assert!(Store::open_without_upgrade(&path).is_ok());
-        std::fs::remove_file(path).unwrap();
-
-        let fresh = std::env::temp_dir().join(format!("zreport-{}.db", crate::engine::new_id()));
-        let store = Store::open_without_upgrade(&fresh).unwrap();
-        store.kv_set("k", "v").unwrap();
-        drop(store);
-        std::fs::remove_file(fresh).unwrap();
-    }
-
-    #[test]
     fn independent_settings_changes_preserve_privacy_and_fail_closed() {
         let store = Store::open(":memory:").unwrap();
         store
@@ -1261,56 +1212,15 @@ mod tests {
     }
 
     #[test]
-    fn auto_eligibility_uses_elapsed_time_throttle_and_cooldown() {
+    fn unfinished_reads_delay_retries_until_one_completes() {
         let s = Store::open(":memory:").unwrap();
-        let now = jiff::Timestamp::now();
-        assert!(!s.auto_due(now, true).unwrap());
-        s.kv_set("read_initialized", "true").unwrap();
-        s.kv_set(
-            "last_successful_read_at",
-            &(now - jiff::SignedDuration::from_hours(23)).to_string(),
-        )
-        .unwrap();
-        assert!(!s.auto_due(now, false).unwrap());
-        s.kv_set(
-            "last_successful_read_at",
-            &(now - jiff::SignedDuration::from_hours(24)).to_string(),
-        )
-        .unwrap();
-        assert!(s.auto_due(now, true).unwrap());
-        assert!(!s.auto_due(now, true).unwrap());
-        assert!(s
-            .auto_due(now + jiff::SignedDuration::from_mins(15), true)
-            .unwrap());
-        s.kv_set(
-            "retry_after",
-            &(now + jiff::SignedDuration::from_mins(30)).to_string(),
-        )
-        .unwrap();
-        assert!(!s.auto_due(now, false).unwrap());
-        assert!(s
-            .auto_due(now + jiff::SignedDuration::from_mins(30), false)
-            .unwrap());
-        s.patch_settings(&serde_json::json!({"auto_catchup":false}))
-            .unwrap();
-        assert!(!s
-            .auto_due(now + jiff::SignedDuration::from_hours(24), false)
-            .unwrap());
-    }
-
-    #[test]
-    fn failures_and_cancellation_do_not_advance_freshness() {
-        let s = Store::open(":memory:").unwrap();
-        s.queue_read("r", "xread", "test", "2026-09-15T10:00:00Z")
-            .unwrap();
-        for status in ["failed", "cancelled", "interrupted", "busy"] {
+        s.queue_read("r", "xread", "2026-09-15T10:00:00Z").unwrap();
+        for status in ["failed", "cancelled", "interrupted"] {
+            s.kv_delete("retry_after").unwrap();
             s.finish_read("r", status, "test").unwrap();
-            assert!(s.kv_get("last_successful_read_at").is_none());
-            assert!(s.kv_get("read_initialized").is_none());
+            assert!(s.kv_get("retry_after").is_some());
         }
         s.finish_read("r", "completed", "test").unwrap();
-        assert!(s.kv_get("last_successful_read_at").is_some());
-        assert_eq!(s.kv_get("read_initialized").as_deref(), Some("true"));
         assert!(s.kv_get("retry_after").is_none());
     }
 }

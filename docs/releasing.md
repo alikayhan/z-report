@@ -1,10 +1,8 @@
 # Releasing
 
-The version lives in `src-tauri/Cargo.toml`, `crates/z-report-core/Cargo.toml`,
-`crates/z-report-cli/Cargo.toml`, and `mods/claude-code/.claude-plugin/plugin.json`;
-packaging fails unless all four match, and the release workflow fails unless the pushed
-tag matches `src-tauri/Cargo.toml`. `package.json` and `tauri.conf.json` deliberately
-carry none. Bump the version, run `cargo check` so `Cargo.lock` follows, then tag:
+The version lives in `src-tauri/Cargo.toml`, and the release workflow fails unless the
+pushed tag matches it. The versions in `crates/` are unpublished and unused.
+`package.json` and `tauri.conf.json` deliberately carry none. Bump the version, run `cargo check` so `Cargo.lock` follows, then tag:
 
 ```sh
 git tag -a v0.2.0 -m "What changed, published as the release notes"
@@ -13,10 +11,9 @@ git push origin v0.2.0
 
 The tag triggers `.github/workflows/release.yml`, which tests, builds
 `aarch64-apple-darwin`, signs, notarizes, and staples the app and DMG, and publishes the
-DMG, updater archive (`.app.tar.gz` + `.sig`), the notarized Claude Code mod archive,
-`latest.json`, and `checksums.txt` as a GitHub release on this repository, then commits
-`.claude-plugin/marketplace.json` on `main` pointing at the new mod archive. Installed
-apps discover the release through `latest.json`, and the mod through the marketplace. Homebrew users get it once `Casks/z-report.rb` in
+DMG, updater archive (`.app.tar.gz` + `.sig`), `latest.json`, and `checksums.txt` as a
+GitHub release on this repository. Installed apps discover the release through
+`latest.json`. Homebrew users get it once `Casks/z-report.rb` in
 [homebrew-tap](https://github.com/alikayhan/homebrew-tap) is bumped; the workflow's run
 summary includes a paste-ready Cask rendered from `packaging/homebrew/Casks/z-report.rb` with the new
 version and DMG SHA-256 filled in.

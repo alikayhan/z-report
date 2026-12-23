@@ -52,10 +52,6 @@ export function renderSettings() {
         .join("")}
       <p class="setting-hint">Claude Code evaluates whenever it is installed and the run succeeds. If it is missing or a run fails, the same evidence goes to Codex instead, and the run records which model answered.</p>
       <div class="setting-row">
-        <label for="set-auto-catchup">Catch up in Claude Code after 24 hours</label>
-        <input type="checkbox" id="set-auto-catchup" ${s.auto_catchup ? "checked" : ""}>
-      </div>
-      <div class="setting-row">
         <label for="set-cost-limit">${metered ? "Stop a Claude Code run past a $5 cost limit" : "Stop a Claude Code run past a high usage limit"}</label>
         <input type="checkbox" id="set-cost-limit" ${s.cost_limit_enabled ? "checked" : ""}>
       </div>
@@ -107,7 +103,6 @@ export function renderSettings() {
   bind("#set-scan", ({ value }) => ({ scan_interval_min: Math.max(5, Number(value) || 30) }));
   bind("#set-prompts", ({ checked }) => ({ retain_prompts: checked }));
   bind("#set-retention", ({ value }) => ({ retention_days: Math.max(0, Number(value) || 0) }));
-  bind("#set-auto-catchup", ({ checked }) => ({ auto_catchup: checked }));
   bind("#set-cost-limit", ({ checked }) => ({ cost_limit_enabled: checked }));
   const repos = $<HTMLTextAreaElement>("#set-repos");
   repos.addEventListener("change", () => void save({

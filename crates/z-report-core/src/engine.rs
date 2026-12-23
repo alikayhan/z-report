@@ -18,10 +18,7 @@ use std::{
     },
 };
 
-pub use crate::store::DATABASE_VERSION;
-
 pub const EVAL_WINDOW_DAYS: i64 = 15;
-pub const PROTOCOL: u32 = 1;
 
 pub struct Engine {
     pub store: Mutex<Store>,
@@ -205,12 +202,7 @@ impl Drop for Monitor {
     }
 }
 
-pub fn run_read(
-    engine: &Engine,
-    id: &str,
-    leased: bool,
-    notify: &dyn Fn(&ReadCycle),
-) -> Result<ReadCycle> {
+pub fn run_read(engine: &Engine, id: &str, notify: &dyn Fn(&ReadCycle)) -> Result<ReadCycle> {
     let mut busy = match engine.lifecycle.begin_evaluation() {
         Some(guard) => guard,
         None => {
@@ -232,10 +224,6 @@ pub fn run_read(
     };
     busy.attach_lock(shared_lock);
     let cycle = store.read_cycle(Some(id))?.context("Read not found")?;
-    if cycle.origin == "auto" && !store.auto_due(jiff::Timestamp::now(), false)? {
-        store.finish_read(id, "skipped", "Recent work is already up to date")?;
-        return Ok(store.read_cycle(Some(id))?.unwrap());
-    }
     store.activate_read(id)?;
     let path = store.path.clone();
     drop(store);
@@ -251,7 +239,7 @@ pub fn run_read(
                 return;
             };
             while !done_thread.load(Ordering::SeqCst) {
-                if store.read_cancelled(&owned_id, leased).unwrap_or(true) {
+                if store.read_cancelled(&owned_id).unwrap_or(true) {
                     cancel.store(true, Ordering::SeqCst);
                     return;
                 }

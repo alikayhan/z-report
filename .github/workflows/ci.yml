@@ -41,11 +41,10 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP" "$package/cargo-deny"
           "$RUNNER_TEMP/$package/cargo-deny" --locked --workspace --target aarch64-apple-darwin check advisories
 
-      - name: Build frontend and test Claude Code mod
+      - name: Build frontend
         run: |
           npm ci
           npm run build
-          npm run mod:check
 
       - name: Check Rust workspace
         run: |

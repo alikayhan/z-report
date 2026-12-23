@@ -324,7 +324,6 @@ pub struct Settings {
     pub claude_path: Option<String>,
     pub retention_days: u32,
     pub cost_limit_enabled: bool,
-    pub auto_catchup: bool,
 }
 
 impl Settings {
@@ -343,7 +342,6 @@ impl Default for Settings {
             claude_path: None,
             retention_days: 90,
             cost_limit_enabled: true,
-            auto_catchup: true,
         }
     }
 }

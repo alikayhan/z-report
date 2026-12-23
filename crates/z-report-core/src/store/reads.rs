@@ -32,8 +32,8 @@ impl Store {
         })
     }
 
-    pub fn queue_read(&self, id: &str, origin: &str, owner: &str, now: &str) -> Result<()> {
-        self.conn.execute("INSERT INTO read_cycles(id,origin,status,owner,started_at,heartbeat_at) VALUES(?1,?2,'queued',?3,?4,?4)", params![id,origin,owner,now])?;
+    pub fn queue_read(&self, id: &str, origin: &str, now: &str) -> Result<()> {
+        self.conn.execute("INSERT INTO read_cycles(id,origin,status,owner,started_at) VALUES(?1,?2,'queued','',?3)", params![id,origin,now])?;
         Ok(())
     }
 
@@ -84,7 +84,7 @@ impl Store {
                 [id],
             )?;
             anyhow::ensure!(changed == 1, "Read is no longer queued");
-            self.kv_set("last_read_attempt_at", &now)
+            Ok(())
         })
     }
 
@@ -129,8 +129,6 @@ impl Store {
                 )?;
             }
             if status == "completed" {
-                self.kv_set("last_successful_read_at", &finished_at)?;
-                self.kv_set("read_initialized", "true")?;
                 self.kv_delete("retry_after")?;
             } else if unfinished {
                 self.kv_set("retry_after", &(now + RETRY_DELAY).to_string())?;
@@ -139,37 +137,17 @@ impl Store {
         })
     }
 
-    pub fn heartbeat_read(&self, id: &str, owner: &str) -> Result<()> {
-        let changed = self.conn.execute(
-            "UPDATE read_cycles SET heartbeat_at=?3 WHERE id=?1 AND owner=?2 AND status IN ('queued','running')",
-            params![id, owner, Timestamp::now().to_string()],
-        )?;
-        if changed == 0 {
-            let matches: bool = self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM read_cycles WHERE id=?1 AND owner=?2)",
-                params![id, owner],
-                |r| r.get(0),
-            )?;
-            anyhow::ensure!(matches, "Read owner mismatch");
-        }
-        Ok(())
-    }
-
     pub fn cancel_read(&self, id: &str) -> Result<()> {
         self.conn.execute("UPDATE read_cycles SET cancel_requested=1 WHERE id=?1 AND status IN ('queued','running')",[id])?;
         Ok(())
     }
 
-    pub fn read_cancelled(&self, id: &str, leased: bool) -> Result<bool> {
-        let (cancel, heartbeat): (bool, String) = self.conn.query_row(
-            "SELECT cancel_requested,heartbeat_at FROM read_cycles WHERE id=?1",
+    pub fn read_cancelled(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT cancel_requested FROM read_cycles WHERE id=?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        Ok(cancel
-            || (leased
-                && Timestamp::now().duration_since(heartbeat.parse::<Timestamp>()?)
-                    > SignedDuration::from_secs(15)))
+            |r| r.get(0),
+        )?)
     }
 
     pub fn scheduled_due(&self, now: Timestamp, settings: &Settings) -> Result<bool> {
@@ -189,31 +167,6 @@ impl Store {
         }
         Ok(local.time() >= settings.scheduled_time()?)
     }
-
-    pub fn auto_due(&self, now: Timestamp, throttle: bool) -> Result<bool> {
-        self.transaction(|| {
-            if !self.settings()?.auto_catchup
-                || self.kv_get("read_initialized").as_deref() != Some("true")
-            {
-                return Ok(false);
-            }
-            if throttle {
-                if self
-                    .kv_timestamp("last_auto_check_at")
-                    .is_some_and(|s| now.duration_since(s) < SignedDuration::from_mins(15))
-                {
-                    return Ok(false);
-                }
-                self.kv_set("last_auto_check_at", &now.to_string())?;
-            }
-            if self.kv_timestamp("retry_after").is_some_and(|s| s > now) {
-                return Ok(false);
-            }
-            Ok(self
-                .kv_timestamp("last_successful_read_at")
-                .is_some_and(|s| now.duration_since(s) >= SignedDuration::from_hours(24)))
-        })
-    }
 }
 
 #[cfg(test)]
@@ -224,18 +177,13 @@ mod tests {
     #[test]
     fn earlier_rfc3339_timestamps_keep_their_offset_and_precision() {
         let store = Store::open(":memory:").unwrap();
-        store.kv_set("read_initialized", "true").unwrap();
         store
-            .kv_set(
-                "last_successful_read_at",
-                "2026-03-29T01:15:00.123456789+01:00",
-            )
+            .kv_set("last_scan_at", "2026-03-29T01:15:00.123456789+01:00")
             .unwrap();
-        let due = "2026-03-30T00:15:00.123456789Z"
-            .parse::<Timestamp>()
-            .unwrap();
-        assert!(!store.auto_due(due - Duration::from_secs(1), false).unwrap());
-        assert!(store.auto_due(due, false).unwrap());
+        assert_eq!(
+            store.kv_timestamp("last_scan_at"),
+            Some("2026-03-29T00:15:00.123456789Z".parse().unwrap())
+        );
     }
 
     #[test]
@@ -250,15 +198,11 @@ mod tests {
         store.kv_set("last_zread_day", "2000-01-01").unwrap();
         assert!(due(now));
         let started = now.to_string();
-        store
-            .queue_read("first", "zread", "desktop", &started)
-            .unwrap();
+        store.queue_read("first", "zread", &started).unwrap();
         store.finish_read("first", "failed", "offline").unwrap();
         assert!(!due(now + Duration::from_mins(29)));
         assert!(due(now + Duration::from_mins(31)));
-        store
-            .queue_read("second", "zread", "desktop", &started)
-            .unwrap();
+        store.queue_read("second", "zread", &started).unwrap();
         store.finish_read("second", "completed", "done").unwrap();
         assert!(!due(now));
         assert!(due(now + Duration::from_hours(26)));
@@ -269,7 +213,7 @@ mod tests {
         let store = Store::open(":memory:").unwrap();
         let now = Timestamp::now();
         store
-            .queue_read("cancel", "zread", "desktop", &now.to_string())
+            .queue_read("cancel", "zread", &now.to_string())
             .unwrap();
         store
             .finish_read("cancel", "cancelled", "user cancelled")
@@ -278,6 +222,5 @@ mod tests {
             store.kv_get("last_zread_day"),
             Some(crate::calendar::local_time(now).date().to_string())
         );
-        assert!(store.kv_get("last_successful_read_at").is_none());
     }
 }
