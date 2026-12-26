@@ -19,7 +19,14 @@ secrets*
 .idea/
 *.swp
 *~
+.agents/
+.claude/
+.codex/
+.cursor/
+.gemini/
 .gstack/
+.opencode/
+.windsurf/
 
 # logs and scratch
 *.log
